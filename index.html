@@ -1,0 +1,917 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0f1316">
+<title>OBD Diagnostyka</title>
+<style>
+/* VOICE: rzeczowy warsztat, czytelny w aucie i w garażu
+   IDEA: zestaw wskaźników — kafelki jak zegary, cienkie wykresy jak taśma rejestratora
+   COLOUR: grafit, podświetlenie błękitne, zielony = OK, bursztyn = uwaga, czerwony = błąd
+   TYPE: systemowy krój, cyfry tabelaryczne
+   LAYOUT: pasek stanu u góry, zakładki, siatka 2 kolumn na telefonie */
+:root{--bg:#0f1316;--panel:#171d21;--panel2:#1e262b;--line:#2a353b;--ink:#e8eef1;--mute:#93a3ac;--acc:#5cc8f2;--ok:#41d08f;--warn:#ffb648;--bad:#ff5f55;color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-tap-highlight-color:transparent}
+body{padding-bottom:calc(env(safe-area-inset-bottom) + 24px);overflow-x:clip}
+button,input{font:inherit;color:inherit}
+button{cursor:pointer}
+:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+.num{font-variant-numeric:tabular-nums}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+
+<style>
+.top{position:sticky;top:0;z-index:10;background:rgba(15,19,22,.95);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);border-bottom:1px solid var(--line);padding:calc(env(safe-area-inset-top) + 10px) 14px 0}
+.bar{display:flex;align-items:center;gap:10px;max-width:900px;margin:0 auto}
+.brand{font-weight:750;font-size:17px;white-space:nowrap}
+.pill{display:inline-flex;align-items:center;gap:7px;font-size:13px;color:var(--mute);background:var(--panel);border:1px solid var(--line);border-radius:99px;padding:4px 10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--mute);flex:none}
+.pill.on .dot{background:var(--ok)}.pill.busy .dot{background:var(--warn);animation:bl 1s infinite}.pill.err .dot{background:var(--bad)}
+@keyframes bl{50%{opacity:.25}}
+.volt{margin-left:auto;font-size:14px;color:var(--mute);white-space:nowrap}
+.volt b{color:var(--ink);font-weight:650}
+@media(max-width:420px){.volt .vl{display:none}.brand{font-size:16px}}
+.proto{max-width:900px;margin:4px auto 0;font-size:12px;color:var(--mute);min-height:16px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tabs{display:flex;max-width:900px;margin:4px auto 0}
+.tab{flex:1;background:none;border:0;color:var(--mute);font-weight:650;padding:10px 0 11px;border-bottom:2px solid transparent;min-height:44px}
+.tab[aria-selected=true]{color:var(--ink);border-color:var(--acc)}
+.tab .badge{display:inline-block;min-width:20px;padding:0 6px;margin-left:6px;border-radius:99px;background:var(--bad);color:#fff;font-size:12px;line-height:20px}
+main{max-width:900px;margin:0 auto;padding:14px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:16px;margin-bottom:12px}
+.card h2{font-size:19px;margin:0 0 6px;line-height:1.2}
+.card p{margin:6px 0;color:var(--mute);font-size:15px}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:44px;padding:0 16px;border-radius:12px;border:1px solid var(--line);background:var(--panel2);font-weight:650;font-size:15px}
+.btn:disabled{opacity:.45;cursor:default}
+.btn.pri{background:var(--acc);border-color:var(--acc);color:#071318}
+.btn.dan{border-color:rgba(255,95,85,.55);color:#ffb4ae}
+.btn.rec{border-color:rgba(255,95,85,.55)}
+.btn.rec.on{background:var(--bad);border-color:var(--bad);color:#fff}
+.btns{display:flex;flex-wrap:wrap;gap:8px}
+.hidden{display:none!important}
+.toast{position:fixed;left:50%;bottom:calc(env(safe-area-inset-bottom) + 18px);transform:translateX(-50%);max-width:min(92vw,520px);background:#2b363c;border:1px solid #3a474e;color:var(--ink);padding:12px 16px;border-radius:12px;font-size:15px;z-index:50;box-shadow:0 8px 30px rgba(0,0,0,.45)}
+.toast.bad{border-color:var(--bad)}
+</style>
+<header class="top">
+  <div class="bar">
+    <span class="brand">OBD Diagnostyka</span>
+    <span class="pill" id="pill"><span class="dot"></span><span id="pillTxt">Rozłączony</span></span>
+    <span class="volt num" id="volt"></span>
+  </div>
+  <div class="proto" id="proto"></div>
+  <nav class="tabs" role="tablist">
+    <button class="tab" role="tab" data-tab="live" aria-selected="true">Na żywo</button>
+    <button class="tab" role="tab" data-tab="dtc" aria-selected="false">Błędy<span class="badge hidden" id="dtcBadge"></span></button>
+    <button class="tab" role="tab" data-tab="term" aria-selected="false">Terminal</button>
+  </nav>
+</header>
+
+<main>
+
+<style>
+.conn .opt{display:grid;grid-template-columns:1fr;gap:10px;margin-top:14px}
+.conn .opt button{display:block;text-align:left;width:100%;padding:13px 14px;border-radius:14px;border:1px solid var(--line);background:var(--panel2);min-height:64px}
+.conn .opt button b{display:block;font-size:16px}
+.conn .opt button span{display:block;font-size:13px;color:var(--mute);margin-top:2px}
+.conn .opt button.main{border-color:var(--acc)}
+.conn .opt button:disabled{opacity:.45}
+.conn ol{margin:8px 0 0;padding-left:20px;color:var(--mute);font-size:15px}
+.conn ol li{margin:3px 0}
+.msg{margin-top:12px;font-size:15px;min-height:22px}
+.msg.err{color:#ffb4ae}
+.warnbox{margin-top:12px;padding:10px 12px;border-radius:12px;background:rgba(255,182,72,.1);border:1px solid rgba(255,182,72,.35);font-size:14px;color:#ffd9a0}
+</style>
+<section class="card conn" id="connCard">
+  <h2>Połącz z adapterem</h2>
+  <ol>
+    <li>Włóż adapter do gniazda OBD i włącz zapłon (silnik może pracować).</li>
+    <li>Zamknij Car Scanner — adapter obsługuje tylko jedno połączenie naraz.</li>
+    <li>Wybierz rodzaj Bluetooth swojego iCar Pro:</li>
+  </ol>
+  <div class="opt">
+    <button id="cBle" class="main"><b>Bluetooth LE (iCar Pro BLE 4.0)</b><span>Na liście wybierz adapter, zwykle „IOS-Vlink” lub „Android-Vlink”.</span></button>
+    <button id="cSer"><b>Bluetooth klasyczny (iCar Pro 3.0)</b><span>Najpierw sparuj adapter w ustawieniach Bluetooth telefonu (PIN zwykle 1234).</span></button>
+    <button id="cDemo"><b>Tryb demo</b><span>Symulowane auto, bez adaptera — do obejrzenia aplikacji.</span></button>
+  </div>
+  <div class="warnbox hidden" id="support"></div>
+  <div class="msg" id="connMsg" aria-live="polite"></div>
+</section>
+<section class="card hidden" id="discCard">
+  <div class="btns" style="align-items:center">
+    <span id="devName" style="flex:1;color:var(--mute);font-size:15px"></span>
+    <button class="btn" id="bDisc">Rozłącz</button>
+  </div>
+</section>
+
+<style>
+.tools{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:12px}
+.tools .rate{margin-left:auto;font-size:13px;color:var(--mute)}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
+.tile{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:10px 12px 9px;text-align:left;width:100%;display:block}
+.tile .lbl,.tile .val{display:block}.tile .lbl{font-size:13px;color:var(--mute);line-height:1.25;min-height:2.5em}
+.tile .val{font-size:30px;font-weight:720;line-height:1.1;margin-top:2px;white-space:nowrap}
+.tile .val small{font-size:14px;color:var(--mute);font-weight:500;margin-left:4px}
+.tile canvas{display:block;width:100%;height:40px;margin-top:6px}
+.tile .mm{display:flex;justify-content:space-between;font-size:12px;color:var(--mute);margin-top:3px}
+.tile.txt .val{font-size:16px;line-height:1.3;white-space:normal;min-height:2.6em;font-weight:650}
+.tile.stale .val{color:var(--mute)}
+.tile.flash{border-color:var(--acc)}
+.empty{color:var(--mute);text-align:center;padding:30px 10px}
+.recp h2{display:flex;align-items:center;gap:8px}
+.recp table{width:100%;border-collapse:collapse;font-size:14px;margin-top:8px}
+.recp th,.recp td{padding:6px 4px;border-bottom:1px solid var(--line);text-align:right}
+.recp th:first-child,.recp td:first-child{text-align:left}
+.recp th{color:var(--mute);font-weight:600;font-size:13px}
+.marks{margin:8px 0 0;padding:0;list-style:none;font-size:14px}
+.marks li{padding:4px 0;color:var(--mute)}
+.marks li b{color:var(--warn)}
+.hint{font-size:13px;color:var(--mute);margin-top:10px}
+</style>
+<section id="pLive" role="tabpanel">
+  <div class="tools" id="tools">
+    <button class="btn" id="bSel">Parametry</button>
+    <button class="btn rec" id="bRec" disabled>● Nagraj</button>
+    <button class="btn hidden" id="bMark">Znacznik</button>
+    <span class="rate num" id="rate"></span>
+  </div>
+  <section class="card recp hidden" id="recPanel"></section>
+  <div class="grid" id="grid"></div>
+  <p class="hint" id="liveHint">Dotknij kafelka, aby wyzerować jego min/maks. Każdy parametr to osobne zapytanie — im mniej wybranych, tym częstsze odczyty.</p>
+</section>
+
+<style>
+.dtcl{list-style:none;margin:0;padding:0}
+.dtcl li{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;padding:12px 0;border-bottom:1px solid var(--line)}
+.dtcl li:last-child{border-bottom:0}
+.code{font:700 20px/1.2 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--warn)}
+.tag{justify-self:start;font-size:12px;border-radius:99px;padding:2px 9px;border:1px solid var(--line);color:var(--mute);align-self:center}
+.tag.st{border-color:rgba(255,95,85,.5);color:#ffb4ae}
+.desc{grid-column:1/-1;font-size:15px}
+.mil{display:flex;align-items:center;gap:10px;font-size:15px}
+.mil i{width:12px;height:12px;border-radius:50%;background:var(--mute);flex:none}
+.mil.on i{background:var(--warn);box-shadow:0 0 10px var(--warn)}
+.ff{width:100%;border-collapse:collapse;font-size:15px;margin-top:6px}
+.ff td{padding:7px 4px;border-bottom:1px solid var(--line)}
+.ff td:first-child{width:56%;color:var(--mute)}.ff td:last-child{text-align:right}
+</style>
+<section id="pDtc" role="tabpanel" class="hidden">
+  <section class="card">
+    <div class="mil" id="mil"><i></i><span>Odczytaj kody, aby zobaczyć stan kontrolki silnika.</span></div>
+    <div class="btns" style="margin-top:14px">
+      <button class="btn pri" id="bCodes" disabled>Odczytaj kody</button>
+      <button class="btn" id="bFF" disabled>Freeze frame</button>
+      <button class="btn dan" id="bClr" disabled>Skasuj kody</button>
+    </div>
+  </section>
+  <section class="card hidden" id="codesCard"><h2>Kody błędów</h2><ul class="dtcl" id="codes"></ul></section>
+  <section class="card hidden" id="ffCard"><h2 id="ffTitle">Freeze frame</h2><p>Warunki pracy silnika zapisane w chwili zapisania kodu.</p><table class="ff num" id="ff"></table></section>
+</section>
+
+<style>
+.term{background:#0a0d0f;border:1px solid var(--line);border-radius:12px;padding:10px;height:min(52vh,460px);overflow:auto;font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre-wrap;word-break:break-all}
+.term .tx{color:var(--acc)}.term .rx{color:var(--ink)}.term .er{color:#ffb4ae}.term .ts{color:#5d6b73}
+.tin{display:flex;gap:8px;margin-top:10px}
+.tin input{flex:1;min-height:44px;border-radius:12px;border:1px solid var(--line);background:var(--panel2);padding:0 12px;font-size:16px;text-transform:uppercase}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+.chips button{min-height:36px;padding:0 12px;border-radius:99px;border:1px solid var(--line);background:var(--panel);font:13px ui-monospace,Menlo,Consolas,monospace}
+.chk{display:flex;align-items:center;gap:8px;margin-top:10px;font-size:14px;color:var(--mute)}
+.chk input{width:20px;height:20px}
+</style>
+<section id="pTerm" role="tabpanel" class="hidden">
+  <div class="term" id="term"></div>
+  <form class="tin" id="tform">
+    <input id="tcmd" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="np. ATRV lub 010C" aria-label="Polecenie">
+    <button class="btn pri" id="tsend" disabled>Wyślij</button>
+  </form>
+  <div class="chips" id="chips"></div>
+  <label class="chk"><input type="checkbox" id="logPoll"> Pokazuj ruch odpytywania na żywo</label>
+  <p class="hint">Polecenia trafiają prosto do ELM327. Tryb 01 = dane bieżące, 02 = freeze frame, 03 = kody, 04 = kasowanie kodów (ostrożnie).</p>
+</section>
+
+</main>
+
+<style>
+dialog{background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:18px;padding:0;width:min(94vw,520px);max-height:86vh}
+dialog::backdrop{background:rgba(0,0,0,.6)}
+.dh{padding:16px 16px 6px;font-weight:700;font-size:18px}
+.db{padding:0 16px;overflow:auto;max-height:60vh}
+.df{display:flex;gap:8px;justify-content:flex-end;padding:14px 16px 16px;flex-wrap:wrap}
+.plist label{display:flex;align-items:center;gap:12px;padding:10px 2px;border-bottom:1px solid var(--line);font-size:15px}
+.plist label input{width:22px;height:22px;flex:none}
+.plist label.na{opacity:.4}
+.plist label span small{display:block;color:var(--mute);font-size:12px}
+</style>
+<dialog id="dSel">
+  <div class="dh">Parametry na żywo</div>
+  <div class="db plist" id="plist"></div>
+  <div class="df"><button class="btn" id="selDef">Domyślne</button><button class="btn pri" id="selOk">Gotowe</button></div>
+</dialog>
+<dialog id="dConf">
+  <div class="dh" id="confT"></div>
+  <div class="db"><p id="confB" style="color:var(--mute);margin:0"></p></div>
+  <div class="df"><button class="btn" id="confNo">Anuluj</button><button class="btn dan" id="confYes">Tak</button></div>
+</dialog>
+<div class="toast hidden" id="toast" role="status"></div>
+
+<script>
+{
+const $ = s => document.querySelector(s);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const hex2 = n => n.toString(16).toUpperCase().padStart(2, '0');
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const LS = {get(k, d){try{const v = localStorage.getItem(k);return v == null ? d : JSON.parse(v)}catch(e){return d}}, set(k, v){try{localStorage.setItem(k, JSON.stringify(v));return true}catch(e){return false}}};
+
+/* ---------- Definicje parametrów (tryb 01, standard SAE J1979) ---------- */
+const FUELSYS = {0:'—',1:'Pętla otwarta: silnik zimny',2:'Pętla zamknięta (sonda lambda)',4:'Pętla otwarta: obciążenie / hamowanie silnikiem',8:'Pętla otwarta: usterka układu',16:'Pętla zamknięta: usterka sondy'};
+const FUELSHORT = {0:'',1:'OL zimny',2:'CL',4:'OL obciążenie',8:'OL usterka',16:'CL usterka sondy'};
+const PID = {
+  0x03:{n:'Układ paliwowy', txt:true, f:a=>a},
+  0x04:{n:'Obciążenie silnika', u:'%', d:0, f:a=>a*100/255},
+  0x05:{n:'Temp. płynu chłodniczego', u:'°C', d:0, f:a=>a-40},
+  0x06:{n:'Korekta krótkoterm. (STFT)', u:'%', d:1, f:a=>(a-128)*100/128},
+  0x07:{n:'Korekta długoterm. (LTFT)', u:'%', d:1, f:a=>(a-128)*100/128},
+  0x0A:{n:'Ciśnienie paliwa', u:'kPa', d:0, f:a=>a*3},
+  0x0B:{n:'Ciśnienie w kolektorze (MAP)', u:'kPa', d:0, f:a=>a},
+  0x0C:{n:'Obroty silnika', u:'obr/min', d:0, f:(a,b)=>(a*256+b)/4},
+  0x0D:{n:'Prędkość', u:'km/h', d:0, f:a=>a},
+  0x0E:{n:'Kąt wyprzedzenia zapłonu', u:'°', d:1, f:a=>a/2-64},
+  0x0F:{n:'Temp. powietrza dolotowego', u:'°C', d:0, f:a=>a-40},
+  0x10:{n:'Przepływ powietrza (MAF)', u:'g/s', d:1, f:(a,b)=>(a*256+b)/100},
+  0x11:{n:'Położenie przepustnicy', u:'%', d:1, f:a=>a*100/255},
+  0x14:{n:'Sonda lambda B1S1 (przed kat.)', u:'V', d:2, f:a=>a/200},
+  0x15:{n:'Sonda lambda B1S2 (za kat.)', u:'V', d:2, f:a=>a/200},
+  0x16:{n:'Sonda lambda B1S3', u:'V', d:2, f:a=>a/200},
+  0x17:{n:'Sonda lambda B1S4', u:'V', d:2, f:a=>a/200},
+  0x18:{n:'Sonda lambda B2S1', u:'V', d:2, f:a=>a/200},
+  0x19:{n:'Sonda lambda B2S2', u:'V', d:2, f:a=>a/200},
+  0x1F:{n:'Czas pracy od rozruchu', u:'s', d:0, f:(a,b)=>a*256+b},
+  0x21:{n:'Przebieg z zapaloną MIL', u:'km', d:0, f:(a,b)=>a*256+b},
+  0x2C:{n:'Zadane EGR', u:'%', d:0, f:a=>a*100/255},
+  0x2E:{n:'Wysterowanie zaworu EVAP', u:'%', d:0, f:a=>a*100/255},
+  0x2F:{n:'Poziom paliwa', u:'%', d:0, f:a=>a*100/255},
+  0x30:{n:'Rozgrzania od skasowania kodów', u:'', d:0, f:a=>a},
+  0x31:{n:'Przebieg od skasowania kodów', u:'km', d:0, f:(a,b)=>a*256+b},
+  0x33:{n:'Ciśnienie atmosferyczne', u:'kPa', d:0, f:a=>a},
+  0x3C:{n:'Temp. katalizatora B1S1', u:'°C', d:0, f:(a,b)=>(a*256+b)/10-40},
+  0x42:{n:'Napięcie zasilania sterownika', u:'V', d:2, f:(a,b)=>(a*256+b)/1000},
+  0x43:{n:'Obciążenie bezwzględne', u:'%', d:0, f:(a,b)=>(a*256+b)*100/255},
+  0x44:{n:'Zadana lambda', u:'λ', d:3, f:(a,b)=>(a*256+b)*2/65536},
+  0x45:{n:'Względne położenie przepustnicy', u:'%', d:1, f:a=>a*100/255},
+  0x46:{n:'Temp. otoczenia', u:'°C', d:0, f:a=>a-40},
+  0x47:{n:'Położenie przepustnicy B', u:'%', d:1, f:a=>a*100/255},
+  0x49:{n:'Położenie pedału gazu D', u:'%', d:1, f:a=>a*100/255},
+  0x4C:{n:'Zadane położenie przepustnicy', u:'%', d:1, f:a=>a*100/255},
+};
+const PID_ORDER = Object.keys(PID).map(Number).sort((a,b)=>a-b);
+const DEFAULT_SEL = [0x0C,0x0B,0x06,0x07,0x0E,0x05,0x11,0x03,0x14,0x04];
+const FF_PIDS = [0x03,0x04,0x05,0x06,0x07,0x0B,0x0C,0x0D,0x0E,0x0F,0x11];
+
+/* ---------- Opisy kodów (wybrane kody ogólne) ---------- */
+const DTC = {
+P0010:'Obwód siłownika wałka rozrządu „A” (zawór OCV), bank 1',P0011:'Wałek rozrządu „A” zbyt wyprzedzony / wydajność układu, bank 1',P0012:'Wałek rozrządu „A” zbyt opóźniony, bank 1',
+P0013:'Obwód siłownika wałka rozrządu „B”, bank 1',P0014:'Wałek rozrządu „B” zbyt wyprzedzony, bank 1',P0015:'Wałek rozrządu „B” zbyt opóźniony, bank 1',
+P0016:'Korelacja położenia wału korbowego i wałka rozrządu (bank 1, czujnik A)',P0017:'Korelacja położenia wału korbowego i wałka rozrządu (bank 1, czujnik B)',
+P0030:'Obwód grzałki sondy lambda B1S1',P0031:'Grzałka sondy lambda B1S1 — niskie napięcie',P0032:'Grzałka sondy lambda B1S1 — wysokie napięcie',
+P0036:'Obwód grzałki sondy lambda B1S2',P0037:'Grzałka sondy lambda B1S2 — niskie napięcie',P0038:'Grzałka sondy lambda B1S2 — wysokie napięcie',
+P0068:'Korelacja ciśnienia w kolektorze (MAP) / przepływu z położeniem przepustnicy',
+P0100:'Obwód przepływomierza (MAF)',P0101:'Przepływomierz — zakres/wydajność',P0105:'Obwód czujnika MAP / ciśnienia atmosferycznego',P0106:'Czujnik MAP — zakres/wydajność',P0107:'Czujnik MAP — niskie napięcie',P0108:'Czujnik MAP — wysokie napięcie',
+P0110:'Obwód czujnika temp. powietrza dolotowego',P0112:'Czujnik temp. powietrza dolotowego — niskie napięcie',P0113:'Czujnik temp. powietrza dolotowego — wysokie napięcie',
+P0115:'Obwód czujnika temp. płynu chłodniczego',P0116:'Czujnik temp. płynu — zakres/wydajność',P0117:'Czujnik temp. płynu — niskie napięcie',P0118:'Czujnik temp. płynu — wysokie napięcie',
+P0120:'Obwód czujnika położenia przepustnicy (TPS)',P0121:'Czujnik położenia przepustnicy — zakres/wydajność',P0122:'Czujnik położenia przepustnicy — niskie napięcie',P0123:'Czujnik położenia przepustnicy — wysokie napięcie',
+P0125:'Zbyt niska temp. płynu do pracy w pętli zamkniętej',P0128:'Termostat — temp. płynu poniżej temp. regulacji',
+P0130:'Obwód sondy lambda B1S1',P0131:'Sonda lambda B1S1 — niskie napięcie',P0132:'Sonda lambda B1S1 — wysokie napięcie',P0133:'Sonda lambda B1S1 — wolna reakcja',P0134:'Sonda lambda B1S1 — brak aktywności',P0135:'Obwód grzałki sondy lambda B1S1',
+P0136:'Obwód sondy lambda B1S2',P0137:'Sonda lambda B1S2 — niskie napięcie',P0138:'Sonda lambda B1S2 — wysokie napięcie',P0139:'Sonda lambda B1S2 — wolna reakcja',P0140:'Sonda lambda B1S2 — brak aktywności',P0141:'Obwód grzałki sondy lambda B1S2',
+P0170:'Korekta składu mieszanki, bank 1',P0171:'Mieszanka zbyt uboga, bank 1',P0172:'Mieszanka zbyt bogata, bank 1',
+P0201:'Obwód wtryskiwacza — cylinder 1',P0202:'Obwód wtryskiwacza — cylinder 2',P0203:'Obwód wtryskiwacza — cylinder 3',P0204:'Obwód wtryskiwacza — cylinder 4',P0230:'Obwód przekaźnika pompy paliwa',
+P0300:'Wypadanie zapłonów — losowe / w wielu cylindrach',P0301:'Wypadanie zapłonów — cylinder 1',P0302:'Wypadanie zapłonów — cylinder 2',P0303:'Wypadanie zapłonów — cylinder 3',P0304:'Wypadanie zapłonów — cylinder 4',
+P0325:'Obwód czujnika spalania stukowego 1',P0326:'Czujnik spalania stukowego — zakres/wydajność',P0327:'Czujnik spalania stukowego — niskie napięcie',P0328:'Czujnik spalania stukowego — wysokie napięcie',
+P0335:'Obwód czujnika położenia wału korbowego (CKP)',P0336:'Czujnik położenia wału korbowego — zakres/wydajność',P0337:'Czujnik położenia wału korbowego — niski sygnał',P0338:'Czujnik położenia wału korbowego — wysoki sygnał',P0339:'Czujnik położenia wału korbowego — sygnał przerywany',
+P0340:'Obwód czujnika położenia wałka rozrządu (CMP), bank 1',P0341:'Czujnik położenia wałka rozrządu — zakres/wydajność',P0342:'Czujnik położenia wałka rozrządu — niski sygnał',P0343:'Czujnik położenia wałka rozrządu — wysoki sygnał',
+P0350:'Obwód cewki zapłonowej',P0351:'Obwód cewki zapłonowej A (cyl. 1)',P0352:'Obwód cewki zapłonowej B (cyl. 2)',P0353:'Obwód cewki zapłonowej C (cyl. 3)',P0354:'Obwód cewki zapłonowej D (cyl. 4)',
+P0420:'Sprawność katalizatora poniżej progu, bank 1',P0440:'Układ odparowania paliwa (EVAP) — usterka',P0441:'EVAP — nieprawidłowy przepływ przedmuchu',P0442:'EVAP — mała nieszczelność',P0443:'EVAP — obwód zaworu przedmuchu',P0444:'EVAP — obwód zaworu przedmuchu otwarty',P0445:'EVAP — obwód zaworu przedmuchu zwarty',P0455:'EVAP — duża nieszczelność',
+P0500:'Czujnik prędkości pojazdu',P0501:'Czujnik prędkości pojazdu — zakres/wydajność',P0505:'Układ sterowania biegiem jałowym',P0506:'Obroty biegu jałowego niższe niż zadane',P0507:'Obroty biegu jałowego wyższe niż zadane',P0511:'Obwód zaworu biegu jałowego (ISA)',
+P0560:'Napięcie instalacji',P0562:'Napięcie instalacji — niskie',P0563:'Napięcie instalacji — wysokie',P0601:'Błąd sumy kontrolnej pamięci sterownika',P0605:'Błąd pamięci ROM sterownika',P0650:'Obwód kontrolki silnika (MIL)'
+};
+function dtcDesc(c){
+  if (DTC[c]) return DTC[c];
+  const sys = c[0], d1 = c[1], d2 = c[2];
+  if (d1 === '1' || (d1 === '3' && sys === 'P' && '0123'.includes(d2))) return 'Kod producenta (Kia/Hyundai) — opis w dokumentacji serwisowej.';
+  if (sys === 'P') return 'Kod ogólny, grupa: ' + ({'0':'dozowanie paliwa i powietrza, sterowanie emisją','1':'dozowanie paliwa i powietrza','2':'dozowanie paliwa (wtryskiwacze)','3':'zapłon / wypadanie zapłonów','4':'dodatkowe układy kontroli emisji','5':'prędkość, bieg jałowy, wejścia','6':'sterownik i jego wyjścia','7':'skrzynia biegów','8':'skrzynia biegów','9':'sterownik / skrzynia'}[d2] || 'inne');
+  return ({C:'Podwozie',B:'Nadwozie',U:'Sieć komunikacyjna'}[sys] || '') + ' — kod spoza sterownika silnika.';
+}
+const dtcStr = (a, b) => 'PCBU'[a >> 6] + ((a >> 4) & 3) + (a & 15).toString(16).toUpperCase() + hex2(b);
+
+/* ---------- Parsowanie odpowiedzi ELM327 ---------- */
+function cleanResp(raw, cmd){
+  const c = cmd.replace(/\s/g, '').toUpperCase();
+  return raw.split(/[\r\n]+/).map(l => l.trim()).filter(l => l && l.replace(/\s/g,'').toUpperCase() !== c && !/^SEARCHING/i.test(l) && !/^BUS INIT/i.test(l));
+}
+function isErr(lines){
+  return !lines.length || lines.some(l => /NO DATA|UNABLE|ERROR|STOPPED|BUFFER FULL|BUS BUSY|<RX/i.test(l) || l === '?');
+}
+function hexBytes(h){ const o = []; for (let i = 0; i + 1 < h.length; i += 2) o.push(parseInt(h.slice(i, i + 2), 16)); return o; }
+function toFrames(lines){
+  const out = [], multi = [];
+  for (let l of lines){
+    l = l.replace(/\s+/g, '').toUpperCase();
+    const m = l.match(/^([0-9A-F]):([0-9A-F]*)$/);
+    if (m){ multi.push(m[2]); continue; }
+    if (!/^[0-9A-F]+$/.test(l) || l.length % 2) continue;
+    out.push(hexBytes(l));
+  }
+  if (multi.length) out.unshift(hexBytes(multi.join('')));
+  return out;
+}
+function pidData(lines, pid){
+  for (const f of toFrames(lines)) if (f[0] === 0x41 && f[1] === pid) return f.slice(2);
+  return null;
+}
+function parseDtcs(lines, mode, isCan){
+  const codes = [];
+  for (const f of toFrames(lines)){
+    if (f[0] !== mode + 0x40) continue;
+    let d = f.slice(1);
+    if (isCan){ const n = d[0]; d = d.slice(1, 1 + 2 * Math.min(n, Math.floor((d.length - 1) / 2))); }
+    for (let k = 0; k + 1 < d.length; k += 2){ if (d[k] || d[k + 1]) codes.push(dtcStr(d[k], d[k + 1])); }
+  }
+  return [...new Set(codes)];
+}
+function bitmapPids(d, base){
+  const s = []; const v = ((d[0] << 24) | (d[1] << 16) | (d[2] << 8) | d[3]) >>> 0;
+  for (let i = 1; i <= 32; i++) if ((v >>> (32 - i)) & 1) s.push(base + i);
+  return s;
+}
+
+/* ---------- Transport: Bluetooth LE ---------- */
+const BLE_SERVICES = [
+  'e7810a71-73ae-499d-8c15-faa9aef0c3f2',
+  '000018f0-0000-1000-8000-00805f9b34fb',
+  '0000fff0-0000-1000-8000-00805f9b34fb',
+  '0000ffe0-0000-1000-8000-00805f9b34fb',
+  '6e400001-b5a3-f393-e0a9-e50e24dcca9e',
+  '0000ae30-0000-1000-8000-00805f9b34fb'
+];
+class BleTransport{
+  async open(msg){
+    const dev = await navigator.bluetooth.requestDevice({acceptAllDevices: true, optionalServices: BLE_SERVICES});
+    this.dev = dev; this.name = dev.name || 'Adapter BLE';
+    dev.addEventListener('gattserverdisconnected', () => this.onClose && this.onClose());
+    msg('Łączę z ' + this.name + '…');
+    const server = await dev.gatt.connect();
+    const dec = new TextDecoder();
+    for (const uuid of BLE_SERVICES){
+      let svc; try { svc = await server.getPrimaryService(uuid); } catch(e){ continue; }
+      const chars = await svc.getCharacteristics();
+      const w = chars.find(c => c.properties.write && c.properties.notify) || chars.find(c => c.properties.write || c.properties.writeWithoutResponse);
+      const ns = chars.filter(c => c.properties.notify || c.properties.indicate);
+      if (!w || !ns.length) continue;
+      this.w = w;
+      let got = '';
+      const probe = e => { got += dec.decode(e.target.value); };
+      for (const n of ns){ n.addEventListener('characteristicvaluechanged', probe); try { await n.startNotifications(); } catch(e){} }
+      msg('Sprawdzam kanał ' + uuid.slice(4, 8).toUpperCase() + '…');
+      try { await this.write('ATI\r'); } catch(e){}
+      const t = Date.now();
+      while (!got.includes('>') && Date.now() - t < 2500) await sleep(50);
+      for (const n of ns) n.removeEventListener('characteristicvaluechanged', probe);
+      if (got){
+        for (const n of ns) n.addEventListener('characteristicvaluechanged', e => this.onData && this.onData(dec.decode(e.target.value)));
+        return;
+      }
+      for (const n of ns){ try { await n.stopNotifications(); } catch(e){} }
+    }
+    try { dev.gatt.disconnect(); } catch(e){}
+    throw new Error('Urządzenie nie ma znanego kanału szeregowego BLE albo nie odpowiada. Czy to na pewno adapter OBD?');
+  }
+  async write(s){
+    const data = new TextEncoder().encode(s), w = this.w;
+    for (let i = 0; i < data.length; i += 20){
+      const ch = data.slice(i, i + 20);
+      if (w.properties.writeWithoutResponse && w.writeValueWithoutResponse) await w.writeValueWithoutResponse(ch);
+      else if (w.writeValueWithResponse) await w.writeValueWithResponse(ch);
+      else await w.writeValue(ch);
+    }
+  }
+  async close(){ try { this.dev.gatt.disconnect(); } catch(e){} }
+}
+
+/* ---------- Transport: Bluetooth klasyczny (SPP przez Web Serial) ---------- */
+const SPP = '00001101-0000-1000-8000-00805f9b34fb';
+class SerialTransport{
+  async open(msg){
+    let port;
+    try { port = await navigator.serial.requestPort({filters: [{bluetoothServiceClassId: SPP}]}); }
+    catch(e){ if (e.name === 'TypeError') port = await navigator.serial.requestPort(); else throw e; }
+    const info = port.getInfo ? port.getInfo() : {};
+    this.name = info.bluetoothServiceClassId ? 'Adapter Bluetooth (SPP)' : 'Port szeregowy';
+    msg('Otwieram połączenie…');
+    await port.open({baudRate: 38400});
+    this.port = port; this.writer = port.writable.getWriter(); this.live = true;
+    this.loop();
+  }
+  async loop(){
+    const dec = new TextDecoder();
+    while (this.live && this.port.readable){
+      const r = this.port.readable.getReader(); this.reader = r;
+      try { for (;;){ const {value, done} = await r.read(); if (done) break; if (value) this.onData && this.onData(dec.decode(value, {stream: true})); } }
+      catch(e){ if (!this.port.readable) break; }
+      finally { try { r.releaseLock(); } catch(e){} }
+      if (!this.live) break;
+    }
+    if (this.live){ this.live = false; this.onClose && this.onClose(); }
+  }
+  write(s){ return this.writer.write(new TextEncoder().encode(s)); }
+  async close(){
+    this.live = false;
+    try { await this.reader?.cancel(); } catch(e){}
+    try { this.writer.releaseLock(); } catch(e){}
+    try { await this.port.close(); } catch(e){}
+  }
+}
+
+/* ---------- Transport: symulator (tryb demo) ---------- */
+class DemoTransport{
+  constructor(){ this.name = 'Symulator ELM327 (demo)'; this.echo = true; this.searched = false; this.t0 = Date.now(); this.codes = [[0x00,0x16],[0x00,0x68],[0x01,0x72]]; }
+  async open(){ await sleep(300); }
+  write(s){ for (const c of s.split('\r')) if (c.trim()) this.handle(c.trim()); return Promise.resolve(); }
+  reply(t, ms){ setTimeout(() => this.onData && this.onData(t + '\r\r>'), ms); }
+  eng(){
+    const s = (Date.now() - this.t0) / 1000, ect = Math.min(89 + Math.sin(s / 30), 24 + s * 0.9), cl = ect >= 50;
+    const base = ect < 60 ? 1150 - (ect - 24) * 4 : 860;
+    const rpm = Math.max(0, base + Math.sin(s * 1.7) * 35 + (Math.random() - .5) * 30 + (ect > 80 && (s % 25) < 3 ? -260 : 0));
+    return {s, ect, cl, rpm, map: 36 + (900 - rpm) * 0.02 + (Math.random() - .5) * 3, stft: cl ? Math.sin(s * 2.1) * 7 + (Math.random() - .5) * 3 : 0,
+      adv: 9 + Math.sin(s * 1.3) * 4 + (Math.random() - .5) * 2, o2: cl ? (Math.sin(s * 3.2) > 0 ? .78 : .14) + Math.random() * .05 : .45};
+  }
+  pid(p, e){
+    const B = n => hex2(Math.max(0, Math.min(255, Math.round(n))));
+    const W = n => { n = Math.max(0, Math.min(65535, Math.round(n))); return hex2(n >> 8) + ' ' + hex2(n & 255); };
+    const bm = list => { let v = 0; for (const x of list) v |= 1 << (32 - (x & 31 || 32)); v >>>= 0; return [24,16,8,0].map(k => hex2((v >>> k) & 255)).join(' '); };
+    switch (p){
+      case 0x00: return bm([0x01,0x03,0x04,0x05,0x06,0x07,0x0B,0x0C,0x0D,0x0E,0x0F,0x11,0x13,0x14,0x15,0x1C,0x20]);
+      case 0x20: return bm([0x21,0x33,0x40]);
+      case 0x40: return bm([0x42,0x43,0x44,0x45]);
+      case 0x01: return (this.codes.length ? hex2(0x80 | this.codes.length) : '00') + ' 07 65 00';
+      case 0x03: return (e.cl ? '02' : '01') + ' 00';
+      case 0x04: return B(22 + Math.random() * 3);
+      case 0x05: return B(e.ect + 40);
+      case 0x06: return B(e.stft * 128 / 100 + 128);
+      case 0x07: return B(-3.1 * 128 / 100 + 128);
+      case 0x0B: return B(e.map);
+      case 0x0C: return W(e.rpm * 4);
+      case 0x0D: return '00';
+      case 0x0E: return B((e.adv + 64) * 2);
+      case 0x0F: return B(18 + 40);
+      case 0x11: return B(17);
+      case 0x13: return '03';
+      case 0x14: return B(e.o2 * 200) + ' ' + B(e.stft * 128 / 100 + 128);
+      case 0x15: return B(.66 * 200) + ' FF';
+      case 0x1C: return '06';
+      case 0x21: return W(291);
+      case 0x33: return B(99);
+      case 0x42: return W(13900 + Math.random() * 150);
+      case 0x43: return W(24 * 255 / 100);
+      case 0x44: return W(32768);
+      case 0x45: return B(4);
+    }
+    return null;
+  }
+  handle(c){
+    const u = c.toUpperCase().replace(/\s/g, ''), e = this.echo ? c + '\r' : '';
+    if (u.startsWith('AT')){
+      let r = 'OK';
+      if (u === 'ATZ'){ this.echo = true; r = '\r\rELM327 v2.2'; }
+      else if (u === 'ATI') r = 'ELM327 v2.2';
+      else if (u === 'ATE0') this.echo = false;
+      else if (u === 'ATE1') this.echo = true;
+      else if (u === 'ATRV') r = (13.8 + Math.random() * .2).toFixed(1) + 'V';
+      else if (u === 'ATDP') r = 'AUTO, ISO 14230-4 (KWP FAST)';
+      else if (u === 'ATDPN') r = 'A5';
+      return this.reply(e + r, u === 'ATZ' ? 500 : 25);
+    }
+    if (!/^[0-9A-F]+$/.test(u) || u.length % 2 && u.length > 2 && !/^01[0-9A-F]{2}1$/.test(u)) return this.reply(e + '?', 20);
+    let pre = ''; if (!this.searched){ pre = 'SEARCHING...\r'; this.searched = true; }
+    const mode = parseInt(u.slice(0, 2), 16), p = parseInt(u.slice(2, 4), 16), en = this.eng();
+    let r = 'NO DATA';
+    if (mode === 1){ const d = this.pid(p, en); if (d != null) r = '41 ' + hex2(p) + ' ' + d; }
+    else if (mode === 2){
+      if (!this.codes.length) r = 'NO DATA';
+      else if (p === 0) r = '42 00 00 7E 3E 80 00';
+      else if (p === 2) r = '42 02 00 00 16';
+      else { const ff = {0x03:'02 00',0x04:'2E',0x05:hex2(87 + 40),0x06:hex2(Math.round(-14 * 1.28 + 128)),0x07:hex2(124),0x0B:hex2(61),0x0C:'0D 98',0x0D:'00',0x0E:hex2((4 + 64) * 2),0x0F:hex2(21 + 40),0x11:hex2(25)}[p]; if (ff) r = '42 ' + hex2(p) + ' 00 ' + ff; }
+    }
+    else if (mode === 3){
+      if (!this.codes.length) r = '43 00 00 00 00 00 00';
+      else { const L = []; for (let i = 0; i < this.codes.length; i += 3){ const g = this.codes.slice(i, i + 3); while (g.length < 3) g.push([0, 0]); L.push('43 ' + g.map(x => hex2(x[0]) + ' ' + hex2(x[1])).join(' ')); } r = L.join('\r'); }
+    }
+    else if (mode === 7) r = '47 00 00 00 00 00 00';
+    else if (mode === 4){ this.codes = []; r = '44'; }
+    this.reply(e + pre + r, pre ? 1600 : 45 + Math.random() * 45);
+  }
+  async close(){}
+}
+
+/* ---------- ELM327 ---------- */
+class Elm{
+  constructor(tr, log){ this.tr = tr; this.log = log; this.buf = ''; this.w = null; this.q = Promise.resolve(); this.stale = false; tr.onData = d => this.data(d); }
+  data(d){
+    this.buf += d.replace(/\0/g, '');
+    const i = this.buf.indexOf('>');
+    if (i >= 0 && this.w){ const r = this.buf.slice(0, i); this.buf = this.buf.slice(i + 1); const w = this.w; this.w = null; w(r); }
+  }
+  cmd(c, timeout = 5000, quiet = false){
+    const run = async () => {
+      if (this.stale){ await sleep(250); this.stale = false; }
+      this.buf = '';
+      if (!quiet) this.log('tx', c);
+      const raw = await new Promise((res, rej) => {
+        const t = setTimeout(() => { this.w = null; this.stale = true; rej(new Error('Brak odpowiedzi na ' + c)); }, timeout);
+        this.w = r => { clearTimeout(t); res(r); };
+        Promise.resolve(this.tr.write(c + '\r')).catch(e => { clearTimeout(t); this.w = null; rej(e); });
+      });
+      const lines = cleanResp(raw, c);
+      if (!quiet || isErr(lines)) this.log(isErr(lines) ? 'er' : 'rx', lines.join(' │ ') || '(pusto)');
+      return lines;
+    };
+    const p = this.q.then(run, run);
+    this.q = p.catch(() => {});
+    return p;
+  }
+}
+
+/* ---------- Stan aplikacji ---------- */
+const S = {tr: null, elm: null, connected: false, connecting: false, closing: false, isCan: false, sup: new Set(), sel: LS.get('obd-sel', DEFAULT_SEL), tab: 'live', pollId: 0, polling: false, logPoll: false, vals: {}, hist: {}, mm: {}, reads: 0, fails: 0};
+const rec = {on: false, t0: 0, rows: [], pids: [], marks: 0, mark: '', last: LS.get('obd-last-rec', null)};
+
+function toast(t, bad){ const el = $('#toast'); el.textContent = t; el.className = 'toast' + (bad ? ' bad' : ''); clearTimeout(toast.t); toast.t = setTimeout(() => el.classList.add('hidden'), 4200); }
+function setPill(kind, t){ $('#pill').className = 'pill ' + kind; $('#pillTxt').textContent = t; }
+function connMsg(t, err){ const m = $('#connMsg'); m.textContent = t; m.className = 'msg' + (err ? ' err' : ''); }
+const fmt = (v, d) => v == null || isNaN(v) ? '—' : v.toLocaleString('pl-PL', {minimumFractionDigits: d, maximumFractionDigits: d}).replace('-', '\u2212');
+
+/* ---------- Log terminala ---------- */
+const termEl = $('#term'); const logBuf = [];
+function logLine(kind, text){
+  const d = new Date(), ts = d.toTimeString().slice(0, 8);
+  logBuf.push({kind, text, ts}); if (logBuf.length > 400) logBuf.shift();
+  if (S.tab !== 'term') return;
+  const div = document.createElement('div');
+  div.innerHTML = '<span class="ts">' + ts + '</span> <span class="' + kind + '">' + (kind === 'tx' ? '› ' : '') + esc(text) + '</span>';
+  termEl.appendChild(div);
+  while (termEl.childNodes.length > 400) termEl.firstChild.remove();
+  termEl.scrollTop = termEl.scrollHeight;
+}
+function renderTerm(){
+  termEl.innerHTML = logBuf.map(l => '<div><span class="ts">' + l.ts + '</span> <span class="' + l.kind + '">' + (l.kind === 'tx' ? '› ' : '') + esc(l.text) + '</span></div>').join('') || '<div class="ts">Brak ruchu. Po połączeniu zobaczysz tu polecenia i odpowiedzi adaptera.</div>';
+  termEl.scrollTop = termEl.scrollHeight;
+}
+
+/* ---------- Połączenie ---------- */
+async function readSupported(){
+  const sup = new Set();
+  for (let base = 0; base <= 0xA0; base += 0x20){
+    if (base && !sup.has(base)) break;
+    const lines = await S.elm.cmd('01' + hex2(base), base ? 6000 : 20000);
+    if (isErr(lines)){
+      if (!base) throw new Error(lines.some(l => /UNABLE|NO DATA|BUS|ERROR/i.test(l)) ? 'Adapter działa, ale nie łączy się ze sterownikiem silnika. Włącz zapłon i spróbuj ponownie.' : 'Sterownik nie odpowiedział na zapytanie 0100.');
+      break;
+    }
+    for (const f of toFrames(lines)) if (f[0] === 0x41 && f[1] === base && f.length >= 6) bitmapPids(f.slice(2), base).forEach(x => sup.add(x));
+  }
+  return sup;
+}
+async function connect(kind){
+  if (S.connecting || S.connected) return;
+  S.connecting = true; setPill('busy', 'Łączenie…'); ['#cBle','#cSer','#cDemo'].forEach(s => $(s).disabled = true);
+  let tr = null;
+  try {
+    tr = kind === 'ble' ? new BleTransport() : kind === 'serial' ? new SerialTransport() : new DemoTransport();
+    connMsg(kind === 'demo' ? 'Uruchamiam symulator…' : 'Wybierz adapter z listy…');
+    await tr.open(connMsg);
+    S.tr = tr; tr.onClose = onLost;
+    const elm = new Elm(tr, logLine); S.elm = elm;
+    connMsg('Inicjalizacja ELM327…');
+    await elm.cmd('ATZ', 4000).catch(() => {});
+    await sleep(kind === 'demo' ? 50 : 400);
+    for (const c of ['ATE0', 'ATL0', 'ATH0', 'ATAT1', 'ATSP0']) await elm.cmd(c, 2500).catch(() => {});
+    const ver = (await elm.cmd('ATI', 2500).catch(() => [])).join(' ');
+    connMsg('Łączę się z autem — szukanie protokołu może potrwać do 20 s…');
+    S.sup = await readSupported();
+    const dpn = (await elm.cmd('ATDPN', 2500).catch(() => [''])).join('').trim().toUpperCase().replace(/^A/, '');
+    const pn = parseInt(dpn, 16) || 0; S.isCan = pn >= 6 && pn <= 12;
+    const dp = (await elm.cmd('ATDP', 2500).catch(() => [''])).join(' ').replace(/^AUTO,\s*/i, '');
+    S.connected = true;
+    $('#proto').textContent = [ver, dp].filter(Boolean).join(' · ');
+    $('#devName').textContent = tr.name;
+    setPill('on', 'Połączony'); connMsg('');
+    keepAwake(); readVoltage(); render();
+    updatePolling();
+    readStatus().catch(() => {});
+  } catch(e){
+    const m = e.name === 'NotFoundError' ? 'Nie wybrano urządzenia.' : e.name === 'SecurityError' ? 'Przeglądarka zablokowała Bluetooth. Strona musi być otwarta bezpośrednio przez https:// w Chrome.' : (e.message || String(e));
+    connMsg(m, true); setPill('err', 'Rozłączony');
+    S.closing = true; try { await tr?.close(); } catch(x){} S.closing = false;
+    S.tr = S.elm = null;
+  } finally {
+    S.connecting = false; ['#cBle','#cSer','#cDemo'].forEach(s => $(s).disabled = false); applySupport();
+  }
+}
+function onLost(){
+  if (S.closing || !S.connected) return;
+  S.connected = false; S.polling = false; S.tr = S.elm = null;
+  if (rec.on) stopRec();
+  setPill('err', 'Połączenie przerwane'); toast('Połączenie z adapterem zostało przerwane.', true);
+  render();
+}
+async function disconnect(){
+  S.closing = true; S.polling = false; if (rec.on) stopRec();
+  try { await S.tr?.close(); } catch(e){}
+  S.connected = false; S.tr = S.elm = null; S.closing = false;
+  try { await S.wl?.release(); } catch(e){}
+  setPill('', 'Rozłączony'); $('#proto').textContent = ''; $('#volt').textContent = ''; $('#rate').textContent = '';
+  render();
+}
+async function keepAwake(){ try { if ('wakeLock' in navigator && document.visibilityState === 'visible') S.wl = await navigator.wakeLock.request('screen'); } catch(e){} }
+document.addEventListener('visibilitychange', () => { if (S.connected && document.visibilityState === 'visible') keepAwake(); });
+async function readVoltage(){
+  try { const l = await S.elm.cmd('ATRV', 2500, true); const v = parseFloat((l[0] || '').replace(',', '.')); if (!isNaN(v)) $('#volt').innerHTML = '<span class="vl">Akumulator </span><b>' + fmt(v, 1) + ' V</b>'; } catch(e){}
+}
+
+/* ---------- Dane na żywo ---------- */
+const activePids = () => S.sel.filter(p => PID[p] && (!S.connected || S.sup.has(p)));
+function updatePolling(){
+  const want = S.connected && (S.tab === 'live' || rec.on);
+  if (want && !S.polling){ S.polling = true; pollLoop(++S.pollId); }
+  else if (!want) S.polling = false;
+}
+async function pollLoop(id){
+  let lastV = Date.now(), lastR = Date.now(), cnt = 0;
+  while (S.polling && S.pollId === id && S.connected){
+    const list = activePids();
+    if (!list.length){ await sleep(300); continue; }
+    const cyc = {};
+    for (const pid of list){
+      if (!S.polling || S.pollId !== id || !S.connected) return;
+      try {
+        const lines = await S.elm.cmd('01' + hex2(pid) + (S.isCan ? '1' : ''), 3000, !S.logPoll);
+        const d = pidData(lines, pid), def = PID[pid];
+        if (d && d.length >= def.f.length){ const v = def.f(...d); cyc[pid] = v; setVal(pid, v); cnt++; S.fails = 0; }
+        else markStale(pid);
+      } catch(e){ S.fails++; markStale(pid); if (S.fails > 8){ setPill('err', 'Brak odpowiedzi'); await sleep(500); } }
+      if (S.fails === 0 && $('#pill').classList.contains('err') && S.connected) setPill('on', 'Połączony');
+    }
+    if (rec.on) addRow(cyc);
+    const now = Date.now();
+    if (now - lastR >= 2000){ $('#rate').textContent = fmt(cnt * 1000 / (now - lastR), 1) + ' odczytów/s'; cnt = 0; lastR = now; }
+    if (now - lastV > 6000){ lastV = now; await readVoltage(); }
+  }
+}
+function setVal(pid, v){
+  S.vals[pid] = v;
+  const h = S.hist[pid] || (S.hist[pid] = []); h.push(v); if (h.length > 150) h.shift();
+  const mm = S.mm[pid] || (S.mm[pid] = {min: v, max: v}); mm.min = Math.min(mm.min, v); mm.max = Math.max(mm.max, v);
+  drawTile(pid);
+}
+function markStale(pid){ const t = document.getElementById('t' + pid); if (t) t.classList.add('stale'); }
+function renderGrid(){
+  const list = activePids(), g = $('#grid');
+  if (!S.connected || !list.length){ g.innerHTML = '<div class="empty" style="grid-column:1/-1">' + (S.connected ? 'Żaden z wybranych parametrów nie jest obsługiwany przez to auto. Wybierz inne w „Parametry”.' : 'Połącz się z adapterem, aby zobaczyć dane.') + '</div>'; return; }
+  g.innerHTML = list.map(p => { const d = PID[p]; return '<button class="tile' + (d.txt ? ' txt' : '') + '" id="t' + p + '" data-p="' + p + '"><span class="lbl">' + esc(d.n) + '</span><span class="val num"><span>—</span>' + (d.u ? '<small>' + esc(d.u) + '</small>' : '') + '</span>' + (d.txt ? '' : '<canvas></canvas><span class="mm num"><span></span><span></span></span>') + '</button>'; }).join('');
+  list.forEach(drawTile);
+}
+function drawTile(pid){
+  const t = document.getElementById('t' + pid); if (!t) return;
+  const d = PID[pid], v = S.vals[pid];
+  t.classList.remove('stale');
+  if (v == null) return;
+  if (d.txt){ t.querySelector('.val span').textContent = FUELSYS[v] || ('Kod ' + v); return; }
+  t.querySelector('.val span').textContent = fmt(v, d.d);
+  const mm = S.mm[pid], s = t.querySelectorAll('.mm span');
+  s[0].textContent = 'min ' + fmt(mm.min, d.d); s[1].textContent = 'maks ' + fmt(mm.max, d.d);
+  const c = t.querySelector('canvas'), h = S.hist[pid] || [];
+  const W = c.clientWidth, H = c.clientHeight, r = devicePixelRatio || 1;
+  if (!W) return;
+  if (c.width !== Math.round(W * r)){ c.width = Math.round(W * r); c.height = Math.round(H * r); }
+  const x = c.getContext('2d'); x.setTransform(r, 0, 0, r, 0, 0); x.clearRect(0, 0, W, H);
+  if (h.length < 2) return;
+  let lo = Math.min(...h), hi = Math.max(...h); if (hi - lo < 1e-6){ lo -= 1; hi += 1; }
+  const pad = (hi - lo) * .1; lo -= pad; hi += pad;
+  const span = Math.max(h.length, 40) - 1, X = i => i / span * W, Y = y => H - (y - lo) / (hi - lo) * H, off = 0;
+  x.beginPath(); h.forEach((y, i) => i ? x.lineTo(X(i), Y(y)) : x.moveTo(X(i), Y(y)));
+  x.strokeStyle = '#5cc8f2'; x.lineWidth = 1.6; x.lineJoin = 'round'; x.stroke();
+  x.lineTo(X(h.length - 1), H); x.lineTo(X(0), H); x.closePath(); x.fillStyle = 'rgba(92,200,242,.12)'; x.fill();
+}
+$('#grid').addEventListener('click', e => { const t = e.target.closest('.tile'); if (!t) return; const p = +t.dataset.p; if (S.vals[p] != null){ S.mm[p] = {min: S.vals[p], max: S.vals[p]}; drawTile(p); } });
+new ResizeObserver(() => activePids().forEach(drawTile)).observe($('#grid'));
+
+/* ---------- Wybór parametrów ---------- */
+function openSel(){
+  const known = S.connected;
+  const items = PID_ORDER.filter(p => !known || S.sup.has(p)).concat(known ? PID_ORDER.filter(p => !S.sup.has(p)) : []);
+  $('#plist').innerHTML = (known ? '' : '<p style="color:var(--mute);font-size:14px">Po połączeniu lista pokaże tylko parametry obsługiwane przez auto.</p>') +
+    items.map(p => { const na = known && !S.sup.has(p); return '<label class="' + (na ? 'na' : '') + '"><input type="checkbox" value="' + p + '"' + (S.sel.includes(p) ? ' checked' : '') + (na ? ' disabled' : '') + '><span>' + esc(PID[p].n) + '<small>PID ' + hex2(p) + (na ? ' · nieobsługiwany przez to auto' : '') + '</small></span></label>'; }).join('');
+  $('#dSel').showModal();
+}
+$('#bSel').onclick = openSel;
+$('#selDef').onclick = () => { $('#plist').querySelectorAll('input').forEach(i => i.checked = DEFAULT_SEL.includes(+i.value)); };
+$('#selOk').onclick = () => {
+  const chosen = [...$('#plist').querySelectorAll('input:checked')].map(i => +i.value);
+  S.sel = DEFAULT_SEL.filter(p => chosen.includes(p)).concat(chosen.filter(p => !DEFAULT_SEL.includes(p)));
+  LS.set('obd-sel', S.sel); $('#dSel').close(); renderGrid();
+};
+
+/* ---------- Nagrywanie ---------- */
+function startRec(){
+  rec.on = true; rec.t0 = Date.now(); rec.rows = []; rec.pids = activePids().slice(); rec.marks = 0; rec.mark = '';
+  $('#recPanel').classList.add('hidden'); keepAwake(); updatePolling(); renderRecBtn();
+  rec.timer = setInterval(() => { renderRecBtn(); if (rec.rows.length && (Date.now() - rec.t0) % 15000 < 1000) saveRec(); }, 1000);
+}
+function addRow(cyc){
+  for (const p of activePids()) if (!rec.pids.includes(p)) rec.pids.push(p);
+  rec.rows.push({t: Date.now() - rec.t0, v: cyc, m: rec.mark}); rec.mark = '';
+}
+function saveRec(){ rec.last = {t0: rec.t0, pids: rec.pids, rows: rec.rows}; if (!LS.set('obd-last-rec', rec.last)) toast('Nagranie jest za duże, by zapisać je w pamięci przeglądarki — pobierz CSV przed zamknięciem strony.', true); }
+function stopRec(){
+  rec.on = false; clearInterval(rec.timer); saveRec(); renderRecBtn(); updatePolling(); renderRecPanel();
+}
+function renderRecBtn(){
+  const b = $('#bRec');
+  if (rec.on){ const s = Math.floor((Date.now() - rec.t0) / 1000); b.textContent = '■ Stop ' + String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0'); b.classList.add('on'); }
+  else { b.textContent = '● Nagraj'; b.classList.remove('on'); }
+  b.disabled = !S.connected && !rec.on;
+  $('#bMark').classList.toggle('hidden', !rec.on);
+}
+$('#bRec').onclick = () => rec.on ? stopRec() : startRec();
+$('#bMark').onclick = () => { rec.marks++; rec.mark = 'Znacznik ' + rec.marks; toast(rec.mark + ' — dodany do nagrania.'); };
+
+function recStats(r){
+  return r.pids.filter(p => !PID[p].txt).map(p => {
+    const vs = r.rows.map(x => x.v[p]).filter(v => v != null);
+    if (!vs.length) return null;
+    return {p, min: Math.min(...vs), max: Math.max(...vs), avg: vs.reduce((a, b) => a + b, 0) / vs.length};
+  }).filter(Boolean);
+}
+const clock = ms => new Date(ms).toTimeString().slice(0, 8);
+function recCsv(r){
+  const head = ['Czas [s]', 'Godzina', 'Znacznik'].concat(r.pids.map(p => PID[p].n + (PID[p].u ? ' [' + PID[p].u + ']' : '')));
+  const last = {};
+  const lines = r.rows.map(row => {
+    const cells = [(row.t / 1000).toFixed(1).replace('.', ','), clock(r.t0 + row.t), row.m || ''];
+    for (const p of r.pids){ const v = row.v[p]; cells.push(v == null ? '' : PID[p].txt ? (FUELSHORT[v] ?? v) : v.toFixed(PID[p].d).replace('.', ',')); }
+    return cells.join(';');
+  });
+  return [head.join(';')].concat(lines).join('\r\n');
+}
+function recSummaryText(r){
+  const dur = r.rows.length ? r.rows[r.rows.length - 1].t / 1000 : 0;
+  let t = 'Nagranie OBD ' + new Date(r.t0).toLocaleString('pl-PL') + ', ' + fmt(dur, 0) + ' s, ' + r.rows.length + ' próbek\n';
+  for (const s of recStats(r)){ const d = PID[s.p]; t += d.n + ': min ' + fmt(s.min, d.d) + ', śr. ' + fmt(s.avg, d.d) + ', maks ' + fmt(s.max, d.d) + ' ' + (d.u || '') + '\n'; }
+  const ms = r.rows.filter(x => x.m);
+  if (ms.length){ t += 'Znaczniki:\n'; for (const m of ms) t += '- ' + m.m + ' (' + fmt(m.t / 1000, 1) + ' s): ' + r.pids.filter(p => m.v[p] != null).map(p => PID[p].n + ' ' + (PID[p].txt ? (FUELSHORT[m.v[p]] ?? m.v[p]) : fmt(m.v[p], PID[p].d))).join(', ') + '\n'; }
+  return t;
+}
+function renderRecPanel(){
+  const r = rec.last, el = $('#recPanel');
+  if (!r || !r.rows || !r.rows.length){ el.classList.add('hidden'); return; }
+  const dur = r.rows[r.rows.length - 1].t / 1000, ms = r.rows.filter(x => x.m);
+  el.innerHTML = '<h2>Ostatnie nagranie</h2><p class="num">' + esc(new Date(r.t0).toLocaleString('pl-PL')) + ' · ' + fmt(dur, 0) + ' s · ' + r.rows.length + ' próbek</p>' +
+    '<div class="btns" style="margin-top:10px"><button class="btn pri" data-a="dl">Pobierz CSV</button><button class="btn" data-a="sh">Udostępnij</button><button class="btn" data-a="cp">Kopiuj podsumowanie</button><button class="btn" data-a="x">Ukryj</button></div>' +
+    '<div style="overflow-x:auto"><table class="num"><thead><tr><th>Parametr</th><th>min</th><th>śr.</th><th>maks</th></tr></thead><tbody>' +
+    recStats(r).map(s => { const d = PID[s.p]; return '<tr><td>' + esc(d.n) + '</td><td>' + fmt(s.min, d.d) + '</td><td>' + fmt(s.avg, d.d) + '</td><td>' + fmt(s.max, d.d) + ' ' + esc(d.u || '') + '</td></tr>'; }).join('') + '</tbody></table></div>' +
+    (ms.length ? '<ul class="marks">' + ms.map(m => '<li><b>' + esc(m.m) + '</b> · ' + fmt(m.t / 1000, 1) + ' s · ' + esc(r.pids.filter(p => m.v[p] != null && !PID[p].txt).slice(0, 5).map(p => PID[p].n.split(' (')[0] + ' ' + fmt(m.v[p], PID[p].d)).join(', ')) + '</li>').join('') + '</ul>' : '');
+  el.classList.remove('hidden');
+}
+$('#recPanel').addEventListener('click', async e => {
+  const a = e.target.closest('button')?.dataset.a, r = rec.last; if (!a || !r) return;
+  const dt = new Date(r.t0), z = n => String(n).padStart(2, '0');
+  const name = 'obd_' + dt.getFullYear() + '-' + z(dt.getMonth() + 1) + '-' + z(dt.getDate()) + '_' + z(dt.getHours()) + '-' + z(dt.getMinutes()) + '.csv';
+  const csv = '﻿' + recCsv(r);
+  if (a === 'dl'){ const u = URL.createObjectURL(new Blob([csv], {type: 'text/csv'})); const l = document.createElement('a'); l.href = u; l.download = name; document.body.appendChild(l); l.click(); l.remove(); setTimeout(() => URL.revokeObjectURL(u), 5000); }
+  if (a === 'sh'){
+    try { const f = new File([csv], name, {type: 'text/csv'}); if (navigator.canShare && navigator.canShare({files: [f]})) await navigator.share({files: [f], title: name}); else toast('Udostępnianie plików nie jest tu dostępne — użyj „Pobierz CSV”.', true); }
+    catch(err){ if (err.name !== 'AbortError') toast('Nie udało się udostępnić: ' + err.message, true); }
+  }
+  if (a === 'cp'){ try { await navigator.clipboard.writeText(recSummaryText(r)); toast('Podsumowanie skopiowane — możesz je wkleić do czatu.'); } catch(err){ toast('Schowek niedostępny.', true); } }
+  if (a === 'x') $('#recPanel').classList.add('hidden');
+});
+
+/* ---------- Kody błędów ---------- */
+async function readStatus(){
+  const l = await S.elm.cmd('0101', 5000);
+  const d = pidData(l, 1); if (!d) return null;
+  const on = !!(d[0] & 0x80), n = d[0] & 0x7F;
+  const m = $('#mil'); m.className = 'mil' + (on ? ' on' : '');
+  m.querySelector('span').textContent = 'Kontrolka silnika (MIL): ' + (on ? 'włączona' : 'wyłączona') + ' · zapisanych kodów: ' + n;
+  const b = $('#dtcBadge'); b.textContent = n; b.classList.toggle('hidden', !n);
+  return {on, n};
+}
+function busy(btn, on){ btn.disabled = on; btn.dataset.t = btn.dataset.t || btn.textContent; btn.textContent = on ? 'Czekaj…' : btn.dataset.t; }
+async function readCodes(){
+  const b = $('#bCodes'); busy(b, true);
+  try {
+    await readStatus().catch(() => {});
+    const st = await S.elm.cmd('03', 9000); const stored = isErr(st) && !st.some(l => /NO DATA/i.test(l)) ? null : parseDtcs(st, 3, S.isCan);
+    const pe = await S.elm.cmd('07', 9000).catch(() => []); const pend = parseDtcs(pe, 7, S.isCan).filter(c => !(stored || []).includes(c));
+    if (stored === null) throw new Error('Sterownik nie zwrócił listy kodów (' + st.join(' ') + ').');
+    const all = stored.map(c => ({c, s: 'zapisany'})).concat(pend.map(c => ({c, s: 'oczekujący'})));
+    $('#codes').innerHTML = all.length ? all.map(x => '<li><span class="code">' + x.c + '</span><span class="tag' + (x.s === 'zapisany' ? ' st' : '') + '">' + x.s + '</span><span class="desc">' + esc(dtcDesc(x.c)) + '</span></li>').join('') : '<li><span class="desc" style="color:var(--ok)">Brak kodów błędów — ani zapisanych, ani oczekujących.</span></li>';
+    $('#codesCard').classList.remove('hidden');
+    if (!all.length){ $('#dtcBadge').classList.add('hidden'); }
+  } catch(e){ toast(e.message, true); }
+  busy(b, false); b.disabled = !S.connected;
+}
+async function readFF(){
+  const b = $('#bFF'); busy(b, true);
+  try {
+    const l0 = await S.elm.cmd('020000', 6000);
+    let sup = null;
+    for (const f of toFrames(l0)) if (f[0] === 0x42 && f[1] === 0 && f.length >= 7) sup = new Set(bitmapPids(f.slice(3, 7), 0));
+    if (isErr(l0) && !sup) throw new Error('Brak danych freeze frame — sterownik ich nie ma (np. kody zostały skasowane).');
+    let code = '';
+    const l2 = await S.elm.cmd('020200', 5000);
+    for (const f of toFrames(l2)) if (f[0] === 0x42 && f[1] === 2 && f.length >= 5 && (f[3] || f[4])) code = dtcStr(f[3], f[4]);
+    const rows = [];
+    for (const p of FF_PIDS){
+      if (sup && !sup.has(p)) continue;
+      const l = await S.elm.cmd('02' + hex2(p) + '00', 5000);
+      for (const f of toFrames(l)) if (f[0] === 0x42 && f[1] === p){ const d = f.slice(3), def = PID[p]; if (d.length >= def.f.length){ const v = def.f(...d); rows.push([def.n, def.txt ? (FUELSYS[v] || v) : fmt(v, def.d) + '\u00a0' + (def.u || '')]); } }
+    }
+    $('#ffTitle').textContent = 'Freeze frame' + (code ? ' — kod ' + code : '');
+    $('#ff').innerHTML = rows.length ? rows.map(r => '<tr><td>' + esc(r[0]) + '</td><td>' + esc(r[1]) + '</td></tr>').join('') : '<tr><td>Sterownik nie zwrócił żadnych wartości.</td><td></td></tr>';
+    $('#ffCard').classList.remove('hidden');
+  } catch(e){ toast(e.message, true); }
+  busy(b, false); b.disabled = !S.connected;
+}
+function ask(title, body){
+  return new Promise(res => {
+    $('#confT').textContent = title; $('#confB').textContent = body;
+    const d = $('#dConf'); d.showModal();
+    $('#confYes').onclick = () => { d.close(); res(true); };
+    $('#confNo').onclick = () => { d.close(); res(false); };
+    d.oncancel = () => res(false);
+  });
+}
+async function clearCodes(){
+  const ok = await ask('Skasować kody błędów?', 'Razem z kodami znikną zapisane dane freeze frame, a monitory gotowości wyzerują się. Jeśli chcesz je zachować, najpierw odczytaj freeze frame. Kasuj przy wyłączonym silniku i włączonym zapłonie.');
+  if (!ok) return;
+  const b = $('#bClr'); busy(b, true);
+  try {
+    const l = await S.elm.cmd('04', 10000);
+    if (toFrames(l).some(f => f[0] === 0x44)){ toast('Kody skasowane.'); await readCodes(); $('#ffCard').classList.add('hidden'); }
+    else toast('Sterownik nie potwierdził kasowania: ' + l.join(' '), true);
+  } catch(e){ toast(e.message, true); }
+  busy(b, false); b.disabled = !S.connected;
+}
+$('#bCodes').onclick = readCodes; $('#bFF').onclick = readFF; $('#bClr').onclick = clearCodes;
+
+/* ---------- Terminal ---------- */
+const CHIPS = ['ATI', 'ATRV', 'ATDP', '0100', '0101', '03', '07', '010C', '010B'];
+$('#chips').innerHTML = CHIPS.map(c => '<button type="button" data-c="' + c + '">' + c + '</button>').join('');
+$('#chips').onclick = e => { const c = e.target.dataset?.c; if (c){ $('#tcmd').value = c; sendTerm(); } };
+$('#tform').onsubmit = e => { e.preventDefault(); sendTerm(); };
+async function sendTerm(){
+  const c = $('#tcmd').value.trim().toUpperCase(); if (!c || !S.connected) return;
+  if (/^04$/.test(c.replace(/\s/g, '')) && !(await ask('Wysłać 04?', 'To polecenie kasuje kody błędów i freeze frame.'))) return;
+  $('#tcmd').value = '';
+  try { await S.elm.cmd(c, 10000); } catch(e){ logLine('er', e.message); }
+}
+$('#logPoll').onchange = e => { S.logPoll = e.target.checked; };
+
+/* ---------- Zakładki i widok ---------- */
+document.querySelector('.tabs').onclick = e => {
+  const t = e.target.closest('.tab'); if (!t) return;
+  S.tab = t.dataset.tab;
+  document.querySelectorAll('.tab').forEach(b => b.setAttribute('aria-selected', b === t));
+  $('#pLive').classList.toggle('hidden', S.tab !== 'live'); $('#pDtc').classList.toggle('hidden', S.tab !== 'dtc'); $('#pTerm').classList.toggle('hidden', S.tab !== 'term');
+  if (S.tab === 'term') renderTerm();
+  if (S.tab === 'live') activePids().forEach(drawTile);
+  updatePolling();
+};
+function render(){
+  $('#connCard').classList.toggle('hidden', S.connected);
+  $('#discCard').classList.toggle('hidden', !S.connected);
+  ['#tools', '#grid', '#liveHint'].forEach(s => $(s).classList.toggle('hidden', !S.connected && !rec.on));
+  ['#bCodes', '#bFF', '#bClr', '#tsend'].forEach(s => $(s).disabled = !S.connected);
+  renderRecBtn(); renderGrid();
+}
+function applySupport(){
+  const ble = !!navigator.bluetooth, ser = !!navigator.serial, w = $('#support'), notes = [];
+  $('#cBle').disabled = !ble; $('#cSer').disabled = !ser;
+  if (!window.isSecureContext) notes.push('Strona nie jest otwarta przez https:// — przeglądarka nie pozwoli użyć Bluetooth.');
+  if (!ble && !ser) notes.push('Ta przeglądarka nie obsługuje Bluetooth dla stron. Na Androidzie otwórz stronę w Chrome; na iPhonie w przeglądarce Bluefy (tylko adapter BLE 4.0).');
+  else if (!ser) notes.push('Bluetooth klasyczny działa tylko w Chrome na Androidzie lub komputerze. Tutaj dostępny jest tylko Bluetooth LE.');
+  else if (!ble) notes.push('Bluetooth LE jest w tej przeglądarce niedostępny.');
+  w.innerHTML = notes.map(esc).join('<br>'); w.classList.toggle('hidden', !notes.length);
+}
+$('#cBle').onclick = () => connect('ble');
+$('#cSer').onclick = () => connect('serial');
+$('#cDemo').onclick = () => connect('demo');
+$('#bDisc').onclick = disconnect;
+
+applySupport(); render(); renderRecPanel();
+window.__obd = {cleanResp, toFrames, pidData, parseDtcs, bitmapPids, dtcStr, dtcDesc, recCsv, S, rec};
+}
+</script>
+</body>
+</html>
