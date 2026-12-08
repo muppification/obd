@@ -89,15 +89,20 @@ main{max-width:900px;margin:0 auto;padding:14px}
   <ol>
     <li>Włóż adapter do gniazda OBD i włącz zapłon (silnik może pracować).</li>
     <li>Zamknij Car Scanner — adapter obsługuje tylko jedno połączenie naraz.</li>
-    <li>Wybierz rodzaj Bluetooth swojego iCar Pro:</li>
+    <li>Wybierz sposób połączenia:</li>
   </ol>
   <div class="opt">
-    <button id="cBle" class="main"><b>Bluetooth LE (iCar Pro BLE 4.0)</b><span>Na liście wybierz adapter, zwykle „IOS-Vlink” lub „Android-Vlink”.</span></button>
-    <button id="cSer"><b>Bluetooth klasyczny (iCar Pro 3.0)</b><span>Najpierw sparuj adapter w ustawieniach Bluetooth telefonu (PIN zwykle 1234).</span></button>
+    <button id="cSer" class="main"><b>Bluetooth klasyczny — „Android-Vlink”</b><span>Adapter musi być sparowany w ustawieniach Bluetooth telefonu (PIN 1234).</span></button>
+    <button id="cBle"><b>Bluetooth LE — „IOS-Vlink”</b><span>Bez parowania; wybierz adapter z listy.</span></button>
     <button id="cDemo"><b>Tryb demo</b><span>Symulowane auto, bez adaptera — do obejrzenia aplikacji.</span></button>
   </div>
   <div class="warnbox hidden" id="support"></div>
   <div class="msg" id="connMsg" aria-live="polite"></div>
+  <div id="clogWrap" class="hidden">
+    <div class="btns" style="justify-content:space-between;align-items:center;margin-top:12px"><b style="font-size:15px">Dziennik połączenia</b><button class="btn" id="clogCopy">Kopiuj dziennik</button></div>
+    <div class="term" id="clog" style="height:auto;max-height:42vh;margin-top:8px"></div>
+  </div>
+  <p class="hint" id="ver"></p>
 </section>
 <section class="card hidden" id="discCard">
   <div class="btns" style="align-items:center">
@@ -172,7 +177,7 @@ main{max-width:900px;margin:0 auto;padding:14px}
 
 <style>
 .term{background:#0a0d0f;border:1px solid var(--line);border-radius:12px;padding:10px;height:min(52vh,460px);overflow:auto;font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre-wrap;word-break:break-all}
-.term .tx{color:var(--acc)}.term .rx{color:var(--ink)}.term .er{color:#ffb4ae}.term .ts{color:#5d6b73}
+.term .in{color:var(--mute)}.term .tx{color:var(--acc)}.term .rx{color:var(--ink)}.term .er{color:#ffb4ae}.term .ts{color:#5d6b73}
 .tin{display:flex;gap:8px;margin-top:10px}
 .tin input{flex:1;min-height:44px;border-radius:12px;border:1px solid var(--line);background:var(--panel2);padding:0 12px;font-size:16px;text-transform:uppercase}
 .chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
@@ -219,6 +224,7 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
 <script>
 {
 const $ = s => document.querySelector(s);
+const VER = '2 (8.12.2026)';
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const hex2 = n => n.toString(16).toUpperCase().padStart(2, '0');
 const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -351,46 +357,63 @@ const BLE_SERVICES = [
   '000018f0-0000-1000-8000-00805f9b34fb',
   '0000fff0-0000-1000-8000-00805f9b34fb',
   '0000ffe0-0000-1000-8000-00805f9b34fb',
+  '49535343-fe7d-4ae5-8fa9-9fafd205e455',
   '6e400001-b5a3-f393-e0a9-e50e24dcca9e',
   '0000ae30-0000-1000-8000-00805f9b34fb'
 ];
+const shortU = u => /^0000[0-9a-f]{4}-0000-1000-8000-00805f9b34fb$/i.test(u) ? u.slice(4, 8).toUpperCase() : u.slice(0, 8).toUpperCase();
+const propsOf = c => ['read', 'write', 'writeWithoutResponse', 'notify', 'indicate'].filter(k => c.properties[k]).join(',');
 class BleTransport{
-  async open(msg){
+  async open(msg, log){
     const dev = await navigator.bluetooth.requestDevice({acceptAllDevices: true, optionalServices: BLE_SERVICES});
     this.dev = dev; this.name = dev.name || 'Adapter BLE';
-    dev.addEventListener('gattserverdisconnected', () => this.onClose && this.onClose());
+    log('in', 'BLE: wybrano „' + this.name + '”');
+    dev.addEventListener('gattserverdisconnected', () => { log('in', 'BLE: adapter rozłączył się'); this.onClose && this.onClose(); });
     msg('Łączę z ' + this.name + '…');
     const server = await dev.gatt.connect();
-    const dec = new TextDecoder();
+    log('in', 'BLE: połączono z GATT');
+    const dec = new TextDecoder(), all = [];
     for (const uuid of BLE_SERVICES){
       let svc; try { svc = await server.getPrimaryService(uuid); } catch(e){ continue; }
-      const chars = await svc.getCharacteristics();
-      const w = chars.find(c => c.properties.write && c.properties.notify) || chars.find(c => c.properties.write || c.properties.writeWithoutResponse);
-      const ns = chars.filter(c => c.properties.notify || c.properties.indicate);
-      if (!w || !ns.length) continue;
-      this.w = w;
-      let got = '';
-      const probe = e => { got += dec.decode(e.target.value); };
-      for (const n of ns){ n.addEventListener('characteristicvaluechanged', probe); try { await n.startNotifications(); } catch(e){} }
-      msg('Sprawdzam kanał ' + uuid.slice(4, 8).toUpperCase() + '…');
-      try { await this.write('ATI\r'); } catch(e){}
-      const t = Date.now();
-      while (!got.includes('>') && Date.now() - t < 2500) await sleep(50);
-      for (const n of ns) n.removeEventListener('characteristicvaluechanged', probe);
-      if (got){
-        for (const n of ns) n.addEventListener('characteristicvaluechanged', e => this.onData && this.onData(dec.decode(e.target.value)));
-        return;
-      }
-      for (const n of ns){ try { await n.stopNotifications(); } catch(e){} }
+      let chars = []; try { chars = await svc.getCharacteristics(); } catch(e){ log('er', 'BLE: usługa ' + shortU(uuid) + ' – ' + e.message); continue; }
+      for (const c of chars){ all.push(c); log('in', 'BLE: usługa ' + shortU(uuid) + ' → ' + shortU(c.uuid) + ' [' + propsOf(c) + ']'); }
     }
+    if (!all.length){ try { dev.gatt.disconnect(); } catch(e){} throw new Error('„' + this.name + '” nie ma żadnej znanej usługi szeregowej BLE.'); }
+    let got = '', from = null;
+    const subs = all.filter(c => c.properties.notify || c.properties.indicate), hs = new Map();
+    for (const n of subs){
+      const h = e => { got += dec.decode(e.target.value); if (!from) from = n; };
+      hs.set(n, h); n.addEventListener('characteristicvaluechanged', h);
+      try { await n.startNotifications(); } catch(e){ log('er', 'BLE: powiadomienia ' + shortU(n.uuid) + ' – ' + e.message); }
+    }
+    const writers = all.filter(c => c.properties.write || c.properties.writeWithoutResponse).sort((a, b) => (b.properties.notify ? 1 : 0) - (a.properties.notify ? 1 : 0));
+    for (const w of writers){
+      for (const mode of ['nr', 'r']){
+        if (!w.properties[mode === 'nr' ? 'writeWithoutResponse' : 'write']) continue;
+        this.w = w; this.mode = mode; got = ''; from = null;
+        msg('Sprawdzam kanał ' + shortU(w.uuid) + '…');
+        try { await this.write('ATI\r'); } catch(e){ log('er', 'BLE: zapis do ' + shortU(w.uuid) + ' – ' + e.message); continue; }
+        const t = Date.now();
+        while (!got.includes('>') && Date.now() - t < 3000) await sleep(50);
+        log(got ? 'rx' : 'in', 'BLE: ' + shortU(w.uuid) + ' (' + (mode === 'nr' ? 'zapis bez potwierdzenia' : 'zapis z potwierdzeniem') + ') → ' + (got ? '„' + got.replace(/\r/g, '⏎').trim() + '” przez ' + shortU(from.uuid) : 'brak odpowiedzi'));
+        if (got){
+          for (const [n, h] of hs) n.removeEventListener('characteristicvaluechanged', h);
+          const src = from;
+          src.addEventListener('characteristicvaluechanged', e => this.onData && this.onData(dec.decode(e.target.value)));
+          for (const n of subs) if (n !== src){ try { await n.stopNotifications(); } catch(e){} }
+          return;
+        }
+      }
+    }
+    for (const [n, h] of hs) n.removeEventListener('characteristicvaluechanged', h);
     try { dev.gatt.disconnect(); } catch(e){}
-    throw new Error('Urządzenie nie ma znanego kanału szeregowego BLE albo nie odpowiada. Czy to na pewno adapter OBD?');
+    throw new Error('Adapter BLE nie odpowiedział na żadnym kanale.');
   }
   async write(s){
     const data = new TextEncoder().encode(s), w = this.w;
     for (let i = 0; i < data.length; i += 20){
       const ch = data.slice(i, i + 20);
-      if (w.properties.writeWithoutResponse && w.writeValueWithoutResponse) await w.writeValueWithoutResponse(ch);
+      if (this.mode === 'nr') await w.writeValueWithoutResponse(ch);
       else if (w.writeValueWithResponse) await w.writeValueWithResponse(ch);
       else await w.writeValue(ch);
     }
@@ -401,8 +424,8 @@ class BleTransport{
 /* ---------- Transport: Bluetooth klasyczny (SPP przez Web Serial) ---------- */
 const SPP = '00001101-0000-1000-8000-00805f9b34fb';
 class SerialTransport{
-  async open(msg){
-    let port;
+  async open(msg, log){
+    let port; this.log = log;
     try { port = await navigator.serial.requestPort({filters: [{bluetoothServiceClassId: SPP}]}); }
     catch(e){ if (e.name === 'TypeError') port = await navigator.serial.requestPort(); else throw e; }
     const info = port.getInfo ? port.getInfo() : {};
@@ -410,6 +433,7 @@ class SerialTransport{
     msg('Otwieram połączenie…');
     await port.open({baudRate: 38400});
     this.port = port; this.writer = port.writable.getWriter(); this.live = true;
+    log('in', 'SPP: port otwarty (' + this.name + ')');
     this.loop();
   }
   async loop(){
@@ -417,7 +441,7 @@ class SerialTransport{
     while (this.live && this.port.readable){
       const r = this.port.readable.getReader(); this.reader = r;
       try { for (;;){ const {value, done} = await r.read(); if (done) break; if (value) this.onData && this.onData(dec.decode(value, {stream: true})); } }
-      catch(e){ if (!this.port.readable) break; }
+      catch(e){ this.log('er', 'SPP: błąd odczytu – ' + e.message); if (!this.port.readable) break; }
       finally { try { r.releaseLock(); } catch(e){} }
       if (!this.live) break;
     }
@@ -515,25 +539,32 @@ class DemoTransport{
 
 /* ---------- ELM327 ---------- */
 class Elm{
-  constructor(tr, log){ this.tr = tr; this.log = log; this.buf = ''; this.w = null; this.q = Promise.resolve(); this.stale = false; tr.onData = d => this.data(d); }
+  constructor(tr, log){ this.tr = tr; this.log = log; this.buf = ''; this.w = null; this.q = Promise.resolve(); this.stale = false; this.rx = 0; tr.onData = d => this.data(d); }
   data(d){
+    this.rx += d.length;
     this.buf += d.replace(/\0/g, '');
     const i = this.buf.indexOf('>');
     if (i >= 0 && this.w){ const r = this.buf.slice(0, i); this.buf = this.buf.slice(i + 1); const w = this.w; this.w = null; w(r); }
   }
   cmd(c, timeout = 5000, quiet = false){
     const run = async () => {
-      if (this.stale){ await sleep(250); this.stale = false; }
+      if (this.stale){ await sleep(300); this.stale = false; }
       this.buf = '';
       if (!quiet) this.log('tx', c);
-      const raw = await new Promise((res, rej) => {
-        const t = setTimeout(() => { this.w = null; this.stale = true; rej(new Error('Brak odpowiedzi na ' + c)); }, timeout);
-        this.w = r => { clearTimeout(t); res(r); };
-        Promise.resolve(this.tr.write(c + '\r')).catch(e => { clearTimeout(t); this.w = null; rej(e); });
-      });
-      const lines = cleanResp(raw, c);
-      if (!quiet || isErr(lines)) this.log(isErr(lines) ? 'er' : 'rx', lines.join(' │ ') || '(pusto)');
-      return lines;
+      try {
+        const raw = await new Promise((res, rej) => {
+          const t = setTimeout(() => {
+            this.w = null; this.stale = true;
+            const part = this.buf.replace(/[\r\n]+/g, '⏎').trim();
+            rej(new Error('Brak odpowiedzi na ' + c + ' po ' + Math.round(timeout / 1000) + ' s' + (part ? ' (dotarło tylko: „' + part.slice(-80) + '”)' : ' (nic nie dotarło)')));
+          }, timeout);
+          this.w = r => { clearTimeout(t); res(r); };
+          Promise.resolve(this.tr.write(c + '\r')).catch(e => { clearTimeout(t); this.w = null; rej(e); });
+        });
+        const lines = cleanResp(raw, c);
+        if (!quiet || isErr(lines)) this.log(isErr(lines) ? 'er' : 'rx', lines.join(' │ ') || '(pusto)');
+        return lines;
+      } catch(e){ if (!quiet) this.log('er', e.message); throw e; }
     };
     const p = this.q.then(run, run);
     this.q = p.catch(() => {});
@@ -555,6 +586,7 @@ const termEl = $('#term'); const logBuf = [];
 function logLine(kind, text){
   const d = new Date(), ts = d.toTimeString().slice(0, 8);
   logBuf.push({kind, text, ts}); if (logBuf.length > 400) logBuf.shift();
+  if (S.connecting || !$('#clogWrap').classList.contains('hidden')) renderClog();
   if (S.tab !== 'term') return;
   const div = document.createElement('div');
   div.innerHTML = '<span class="ts">' + ts + '</span> <span class="' + kind + '">' + (kind === 'tx' ? '› ' : '') + esc(text) + '</span>';
@@ -562,17 +594,23 @@ function logLine(kind, text){
   while (termEl.childNodes.length > 400) termEl.firstChild.remove();
   termEl.scrollTop = termEl.scrollHeight;
 }
+const logHtml = l => '<div><span class="ts">' + l.ts + '</span> <span class="' + l.kind + '">' + (l.kind === 'tx' ? '› ' : '') + esc(l.text) + '</span></div>';
+function renderClog(){ const el = $('#clog'); el.innerHTML = logBuf.slice(-80).map(logHtml).join(''); el.scrollTop = el.scrollHeight; }
+$('#clogCopy').onclick = async () => {
+  const t = 'Dziennik OBD Diagnostyka, wersja ' + VER + '\n' + logBuf.map(l => l.ts + ' ' + (l.kind === 'tx' ? '> ' : l.kind === 'er' ? '! ' : '') + l.text).join('\n');
+  try { await navigator.clipboard.writeText(t); toast('Dziennik skopiowany — wklej go do czatu.'); } catch(e){ toast('Schowek niedostępny — zrób zrzut ekranu dziennika.', true); }
+};
 function renderTerm(){
   termEl.innerHTML = logBuf.map(l => '<div><span class="ts">' + l.ts + '</span> <span class="' + l.kind + '">' + (l.kind === 'tx' ? '› ' : '') + esc(l.text) + '</span></div>').join('') || '<div class="ts">Brak ruchu. Po połączeniu zobaczysz tu polecenia i odpowiedzi adaptera.</div>';
   termEl.scrollTop = termEl.scrollHeight;
 }
 
 /* ---------- Połączenie ---------- */
-async function readSupported(){
+async function readSupported(first = 20000){
   const sup = new Set();
   for (let base = 0; base <= 0xA0; base += 0x20){
     if (base && !sup.has(base)) break;
-    const lines = await S.elm.cmd('01' + hex2(base), base ? 6000 : 20000);
+    const lines = await S.elm.cmd('01' + hex2(base), base ? 6000 : first);
     if (isErr(lines)){
       if (!base) throw new Error(lines.some(l => /UNABLE|NO DATA|BUS|ERROR/i.test(l)) ? 'Adapter działa, ale nie łączy się ze sterownikiem silnika. Włącz zapłon i spróbuj ponownie.' : 'Sterownik nie odpowiedział na zapytanie 0100.');
       break;
@@ -581,36 +619,54 @@ async function readSupported(){
   }
   return sup;
 }
+const PROTO = {'0':'automatyczne szukanie protokołu','5':'ISO 14230-4 KWP (szybka inicjalizacja)','4':'ISO 14230-4 KWP (wolna inicjalizacja)','3':'ISO 9141-2','6':'CAN 11 bit 500 kb/s','8':'CAN 11 bit 250 kb/s'};
+async function findProtocol(elm){
+  const tries = [['0', 45000], ['5', 15000], ['4', 15000], ['3', 15000], ['6', 10000], ['8', 10000]];
+  let last = '';
+  for (const [p, to] of tries){
+    await elm.cmd('ATSP' + p, 3000).catch(() => {});
+    const t0 = Date.now(), label = 'Łączę się z autem: ' + PROTO[p] + '… ';
+    connMsg(label); const tick = setInterval(() => connMsg(label + Math.round((Date.now() - t0) / 1000) + ' s'), 1000);
+    try { const sup = await readSupported(to); clearInterval(tick); return sup; }
+    catch(e){ clearInterval(tick); last = e.message; logLine('er', 'Protokół „' + PROTO[p] + '” nie zadziałał'); }
+  }
+  throw new Error('Adapter odpowiada, ale nie połączył się ze sterownikiem silnika żadnym protokołem. Czy zapłon jest włączony? Ostatni błąd: ' + last);
+}
 async function connect(kind){
   if (S.connecting || S.connected) return;
   S.connecting = true; setPill('busy', 'Łączenie…'); ['#cBle','#cSer','#cDemo'].forEach(s => $(s).disabled = true);
+  logBuf.length = 0; $('#clogWrap').classList.remove('hidden');
+  logLine('in', 'Wersja ' + VER + ' · ' + (navigator.userAgent.match(/(Chrome|Bluefy|Version)\/[\d.]+/g) || []).join(' ') + ' · ' + kind);
   let tr = null;
   try {
     tr = kind === 'ble' ? new BleTransport() : kind === 'serial' ? new SerialTransport() : new DemoTransport();
     connMsg(kind === 'demo' ? 'Uruchamiam symulator…' : 'Wybierz adapter z listy…');
-    await tr.open(connMsg);
+    await tr.open(connMsg, logLine);
     S.tr = tr; tr.onClose = onLost;
     const elm = new Elm(tr, logLine); S.elm = elm;
     connMsg('Inicjalizacja ELM327…');
-    await elm.cmd('ATZ', 4000).catch(() => {});
-    await sleep(kind === 'demo' ? 50 : 400);
-    for (const c of ['ATE0', 'ATL0', 'ATH0', 'ATAT1', 'ATSP0']) await elm.cmd(c, 2500).catch(() => {});
-    const ver = (await elm.cmd('ATI', 2500).catch(() => [])).join(' ');
-    connMsg('Łączę się z autem — szukanie protokołu może potrwać do 20 s…');
-    S.sup = await readSupported();
-    const dpn = (await elm.cmd('ATDPN', 2500).catch(() => [''])).join('').trim().toUpperCase().replace(/^A/, '');
+    if (kind !== 'demo'){ await sleep(600); try { await tr.write('\r'); } catch(e){} await sleep(400); }
+    let ver = '';
+    for (const c of ['ATZ', 'ATI']){
+      try { const l = await elm.cmd(c, c === 'ATZ' ? 5000 : 3000); ver = l.find(x => /ELM|v\d/i.test(x)) || ''; if (ver) break; } catch(e){}
+    }
+    if (!ver) throw new Error('Adapter nie odpowiada na polecenia (odebrano ' + elm.rx + ' bajtów). Wyjmij adapter z gniazda, włóż ponownie i spróbuj jeszcze raz.');
+    for (const c of ['ATE0', 'ATL0', 'ATH0', 'ATAT1']) await elm.cmd(c, 3000).catch(() => {});
+    S.sup = await findProtocol(elm);
+    const dpn = (await elm.cmd('ATDPN', 3000).catch(() => [''])).join('').trim().toUpperCase().replace(/^A/, '');
     const pn = parseInt(dpn, 16) || 0; S.isCan = pn >= 6 && pn <= 12;
-    const dp = (await elm.cmd('ATDP', 2500).catch(() => [''])).join(' ').replace(/^AUTO,\s*/i, '');
-    S.connected = true;
-    $('#proto').textContent = [ver, dp].filter(Boolean).join(' · ');
+    const dp = (await elm.cmd('ATDP', 3000).catch(() => [''])).join(' ').replace(/^AUTO,\s*/i, '');
+    S.connected = true; $('#clogWrap').classList.add('hidden');
+    $('#proto').textContent = [ver.replace(/^.*?(ELM)/i, '$1'), dp].filter(Boolean).join(' · ');
     $('#devName').textContent = tr.name;
     setPill('on', 'Połączony'); connMsg('');
     keepAwake(); readVoltage(); render();
     updatePolling();
     readStatus().catch(() => {});
   } catch(e){
-    const m = e.name === 'NotFoundError' ? 'Nie wybrano urządzenia.' : e.name === 'SecurityError' ? 'Przeglądarka zablokowała Bluetooth. Strona musi być otwarta bezpośrednio przez https:// w Chrome.' : (e.message || String(e));
-    connMsg(m, true); setPill('err', 'Rozłączony');
+    const m = e.name === 'NotFoundError' && /cancel/i.test(e.message) ? 'Nie wybrano urządzenia.' : e.name === 'SecurityError' ? 'Przeglądarka zablokowała Bluetooth. Strona musi być otwarta bezpośrednio przez https:// w Chrome.' : (e.message || String(e));
+    logLine('er', 'BŁĄD: ' + (e.name ? e.name + ': ' : '') + (e.message || e));
+    connMsg(m + ' Poniżej jest dziennik połączenia — skopiuj go i wklej do czatu.', true); setPill('err', 'Rozłączony');
     S.closing = true; try { await tr?.close(); } catch(x){} S.closing = false;
     S.tr = S.elm = null;
   } finally {
@@ -909,6 +965,7 @@ $('#cSer').onclick = () => connect('serial');
 $('#cDemo').onclick = () => connect('demo');
 $('#bDisc').onclick = disconnect;
 
+$('#ver').textContent = 'Wersja ' + VER;
 applySupport(); render(); renderRecPanel();
 window.__obd = {cleanResp, toFrames, pidData, parseDtcs, bitmapPids, dtcStr, dtcDesc, recCsv, S, rec};
 }
