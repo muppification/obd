@@ -52,6 +52,7 @@ main{max-width:900px;margin:0 auto;padding:14px}
 .btn.rec.on{background:var(--bad);border-color:var(--bad);color:#fff}
 .btns{display:flex;flex-wrap:wrap;gap:8px}
 .hidden{display:none!important}
+.fbar{max-width:900px;margin:6px auto 2px;padding:9px 12px;border-radius:10px;background:rgba(255,95,85,.14);border:1px solid rgba(255,95,85,.5);color:#ffd0cb;font-size:14px;line-height:1.35}
 .toast{position:fixed;left:50%;bottom:calc(env(safe-area-inset-bottom) + 18px);transform:translateX(-50%);max-width:min(92vw,520px);background:#2b363c;border:1px solid #3a474e;color:var(--ink);padding:12px 16px;border-radius:12px;font-size:15px;z-index:50;box-shadow:0 8px 30px rgba(0,0,0,.45)}
 .toast.bad{border-color:var(--bad)}
 </style>
@@ -62,6 +63,7 @@ main{max-width:900px;margin:0 auto;padding:14px}
     <span class="volt num" id="volt"></span>
   </div>
   <div class="proto" id="proto"></div>
+  <div class="fbar hidden" id="fbar"></div>
   <nav class="tabs" role="tablist">
     <button class="tab" role="tab" data-tab="live" aria-selected="true">Na żywo</button>
     <button class="tab" role="tab" data-tab="dtc" aria-selected="false">Błędy<span class="badge hidden" id="dtcBadge"></span></button>
@@ -224,7 +226,8 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
 <script>
 {
 const $ = s => document.querySelector(s);
-const VER = '2 (8.12.2026)';
+const VER = '3 (9.12.2026)';
+const FOREIGN = 'Do adaptera równolegle wysyła zapytania inny program (np. Car Scanner działający w tle) i odpowiedzi się mieszają. Zamknij go całkowicie (Ustawienia → Aplikacje → Wymuś zatrzymanie), wyjmij i włóż adapter, potem połącz ponownie.';
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const hex2 = n => n.toString(16).toUpperCase().padStart(2, '0');
 const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -540,8 +543,10 @@ class DemoTransport{
 /* ---------- ELM327 ---------- */
 class Elm{
   constructor(tr, log){ this.tr = tr; this.log = log; this.buf = ''; this.w = null; this.q = Promise.resolve(); this.stale = false; this.rx = 0; tr.onData = d => this.data(d); }
+  foreign(why){ this.foreignHits = (this.foreignHits || 0) + 1; if (this.foreignHits <= 3) this.log('er', 'Obcy ruch na adapterze — ' + why); if (this.onForeign) this.onForeign(); }
   data(d){
     this.rx += d.length;
+    if (!this.w && !this.stale && /4[1-9A-F] ?[0-9A-F]{2}/i.test(d)) this.foreign('dane bez zapytania: ' + d.replace(/[\r\n]+/g, ' ').trim().slice(0, 40));
     this.buf += d.replace(/\0/g, '');
     const i = this.buf.indexOf('>');
     if (i >= 0 && this.w){ const r = this.buf.slice(0, i); this.buf = this.buf.slice(i + 1); const w = this.w; this.w = null; w(r); }
@@ -562,6 +567,8 @@ class Elm{
           Promise.resolve(this.tr.write(c + '\r')).catch(e => { clearTimeout(t); this.w = null; rej(e); });
         });
         const lines = cleanResp(raw, c);
+        const m01 = c.replace(/\s/g, '').toUpperCase().match(/^01([0-9A-F]{2})/);
+        if (m01){ const pid = parseInt(m01[1], 16); if (toFrames(lines).some(f => f[0] === 0x41 && f[1] !== pid)) this.foreign('odpowiedź na ' + c + ' zawiera obce PID-y'); }
         if (!quiet || isErr(lines)) this.log(isErr(lines) ? 'er' : 'rx', lines.join(' │ ') || '(pusto)');
         return lines;
       } catch(e){ if (!quiet) this.log('er', e.message); throw e; }
@@ -611,6 +618,7 @@ async function readSupported(first = 20000){
   for (let base = 0; base <= 0xA0; base += 0x20){
     if (base && !sup.has(base)) break;
     const lines = await S.elm.cmd('01' + hex2(base), base ? 6000 : first);
+    if (!base && toFrames(lines).some(f => f[0] === 0x41) && !toFrames(lines).some(f => f[0] === 0x41 && f[1] === 0)){ const e = new Error(FOREIGN); e.foreign = true; throw e; }
     if (isErr(lines)){
       if (!base) throw new Error(lines.some(l => /UNABLE|NO DATA|BUS|ERROR/i.test(l)) ? 'Adapter działa, ale nie łączy się ze sterownikiem silnika. Włącz zapłon i spróbuj ponownie.' : 'Sterownik nie odpowiedział na zapytanie 0100.');
       break;
@@ -628,7 +636,7 @@ async function findProtocol(elm){
     const t0 = Date.now(), label = 'Łączę się z autem: ' + PROTO[p] + '… ';
     connMsg(label); const tick = setInterval(() => connMsg(label + Math.round((Date.now() - t0) / 1000) + ' s'), 1000);
     try { const sup = await readSupported(to); clearInterval(tick); return sup; }
-    catch(e){ clearInterval(tick); last = e.message; logLine('er', 'Protokół „' + PROTO[p] + '” nie zadziałał'); }
+    catch(e){ clearInterval(tick); if (e.foreign) throw e; last = e.message; logLine('er', 'Protokół „' + PROTO[p] + '” nie zadziałał'); }
   }
   throw new Error('Adapter odpowiada, ale nie połączył się ze sterownikiem silnika żadnym protokołem. Czy zapłon jest włączony? Ostatni błąd: ' + last);
 }
@@ -643,7 +651,8 @@ async function connect(kind){
     connMsg(kind === 'demo' ? 'Uruchamiam symulator…' : 'Wybierz adapter z listy…');
     await tr.open(connMsg, logLine);
     S.tr = tr; tr.onClose = onLost;
-    const elm = new Elm(tr, logLine); S.elm = elm;
+    const elm = new Elm(tr, logLine); S.elm = elm; $('#fbar').classList.add('hidden');
+    elm.onForeign = () => { const b = $('#fbar'); b.textContent = 'Uwaga: ' + FOREIGN; b.classList.remove('hidden'); };
     connMsg('Inicjalizacja ELM327…');
     if (kind !== 'demo'){ await sleep(600); try { await tr.write('\r'); } catch(e){} await sleep(400); }
     let ver = '';
