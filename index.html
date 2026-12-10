@@ -52,7 +52,7 @@ main{max-width:900px;margin:0 auto;padding:14px}
 .btn.rec.on{background:var(--bad);border-color:var(--bad);color:#fff}
 .btns{display:flex;flex-wrap:wrap;gap:8px}
 .hidden{display:none!important}
-.fbar{max-width:900px;margin:6px auto 2px;padding:9px 12px;border-radius:10px;background:rgba(255,95,85,.14);border:1px solid rgba(255,95,85,.5);color:#ffd0cb;font-size:14px;line-height:1.35}
+.fbar{max-width:900px;margin:6px auto 2px;padding:9px 12px;border-radius:10px;background:rgba(255,182,72,.1);border:1px solid rgba(255,182,72,.4);color:#ffd9a0;font-size:14px;line-height:1.35}
 .toast{position:fixed;left:50%;bottom:calc(env(safe-area-inset-bottom) + 18px);transform:translateX(-50%);max-width:min(92vw,520px);background:#2b363c;border:1px solid #3a474e;color:var(--ink);padding:12px 16px;border-radius:12px;font-size:15px;z-index:50;box-shadow:0 8px 30px rgba(0,0,0,.45)}
 .toast.bad{border-color:var(--bad)}
 </style>
@@ -226,8 +226,8 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
 <script>
 {
 const $ = s => document.querySelector(s);
-const VER = '3 (9.12.2026)';
-const FOREIGN = 'Do adaptera równolegle wysyła zapytania inny program (np. Car Scanner działający w tle) i odpowiedzi się mieszają. Zamknij go całkowicie (Ustawienia → Aplikacje → Wymuś zatrzymanie), wyjmij i włóż adapter, potem połącz ponownie.';
+const VER = '4 (10.12.2026)';
+const FOREIGN = 'Inne urządzenie w aucie (najpewniej sterownik instalacji LPG) cały czas odpytuje sterownik silnika przez OBD. Aplikacja odfiltrowuje jego odpowiedzi — odczyty mogą być trochę wolniejsze.';
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const hex2 = n => n.toString(16).toUpperCase().padStart(2, '0');
 const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -506,7 +506,7 @@ class DemoTransport{
     return null;
   }
   handle(c){
-    const u = c.toUpperCase().replace(/\s/g, ''), e = this.echo ? c + '\r' : '';
+    let u = c.toUpperCase().replace(/\s/g, ''); const e = this.echo ? c + '\r' : '';
     if (u.startsWith('AT')){
       let r = 'OK';
       if (u === 'ATZ'){ this.echo = true; r = '\r\rELM327 v2.2'; }
@@ -518,7 +518,8 @@ class DemoTransport{
       else if (u === 'ATDPN') r = 'A5';
       return this.reply(e + r, u === 'ATZ' ? 500 : 25);
     }
-    if (!/^[0-9A-F]+$/.test(u) || u.length % 2 && u.length > 2 && !/^01[0-9A-F]{2}1$/.test(u)) return this.reply(e + '?', 20);
+    if (!/^[0-9A-F]+$/.test(u)) return this.reply(e + '?', 20);
+    if (u.length % 2 && u.length > 2) u = u.slice(0, -1);
     let pre = ''; if (!this.searched){ pre = 'SEARCHING...\r'; this.searched = true; }
     const mode = parseInt(u.slice(0, 2), 16), p = parseInt(u.slice(2, 4), 16), en = this.eng();
     let r = 'NO DATA';
@@ -552,7 +553,7 @@ class Elm{
     if (i >= 0 && this.w){ const r = this.buf.slice(0, i); this.buf = this.buf.slice(i + 1); const w = this.w; this.w = null; w(r); }
   }
   cmd(c, timeout = 5000, quiet = false){
-    const run = async () => {
+    const once = async () => {
       if (this.stale){ await sleep(300); this.stale = false; }
       this.buf = '';
       if (!quiet) this.log('tx', c);
@@ -573,6 +574,8 @@ class Elm{
         return lines;
       } catch(e){ if (!quiet) this.log('er', e.message); throw e; }
     };
+    // ELM327 odrzuca polecenie, które przerwało mu poprzednią pracę (odpowiada STOPPED) — wtedy wysyłamy je jeszcze raz
+    const run = async () => { const l = await once(); if (!l.some(x => /STOPPED/i.test(x))) return l; await sleep(60); return once(); };
     const p = this.q.then(run, run);
     this.q = p.catch(() => {});
     return p;
@@ -612,13 +615,30 @@ function renderTerm(){
   termEl.scrollTop = termEl.scrollHeight;
 }
 
+/* ---------- Zapytania odporne na obcy ruch na magistrali ----------
+   Gdy inne urządzenie odpytuje sterownik, ELM327 zbiera także odpowiedzi na jego zapytania i długo nie kończy.
+   Cyfra liczby odpowiedzi po zapytaniu (np. 010C1) każe mu wrócić od razu; obce ramki odrzucamy i ponawiamy. */
+async function obd(req, want, {tries = 4, timeout = 5000, quiet = false, count = 1} = {}){
+  let lines = [];
+  for (let i = 0; i < tries; i++){
+    lines = await S.elm.cmd(req + (S.single ? String(count) : ''), timeout, quiet);
+    if (S.single && lines.length === 1 && lines[0] === '?'){ S.single = false; logLine('in', 'Adapter nie przyjmuje cyfry liczby odpowiedzi — wyłączam ją'); i--; continue; }
+    if (toFrames(lines).some(want)) return lines;
+    if (isErr(lines) && !lines.some(l => /STOPPED/i.test(l))) return lines;
+  }
+  return lines;
+}
+
 /* ---------- Połączenie ---------- */
 async function readSupported(first = 20000){
   const sup = new Set();
   for (let base = 0; base <= 0xA0; base += 0x20){
     if (base && !sup.has(base)) break;
-    const lines = await S.elm.cmd('01' + hex2(base), base ? 6000 : first);
-    if (!base && toFrames(lines).some(f => f[0] === 0x41) && !toFrames(lines).some(f => f[0] === 0x41 && f[1] === 0)){ const e = new Error(FOREIGN); e.foreign = true; throw e; }
+    const lines = await obd('01' + hex2(base), f => f[0] === 0x41 && f[1] === base, {timeout: base ? 6000 : first});
+    if (!toFrames(lines).some(f => f[0] === 0x41 && f[1] === base)){
+      if (!base && !isErr(lines)) throw new Error('Sterownik nie odpowiedział na zapytanie 0100 (przychodziły tylko odpowiedzi na cudze zapytania).');
+      if (base) break;
+    }
     if (isErr(lines)){
       if (!base) throw new Error(lines.some(l => /UNABLE|NO DATA|BUS|ERROR/i.test(l)) ? 'Adapter działa, ale nie łączy się ze sterownikiem silnika. Włącz zapłon i spróbuj ponownie.' : 'Sterownik nie odpowiedział na zapytanie 0100.');
       break;
@@ -629,14 +649,14 @@ async function readSupported(first = 20000){
 }
 const PROTO = {'0':'automatyczne szukanie protokołu','5':'ISO 14230-4 KWP (szybka inicjalizacja)','4':'ISO 14230-4 KWP (wolna inicjalizacja)','3':'ISO 9141-2','6':'CAN 11 bit 500 kb/s','8':'CAN 11 bit 250 kb/s'};
 async function findProtocol(elm){
-  const tries = [['0', 45000], ['5', 15000], ['4', 15000], ['3', 15000], ['6', 10000], ['8', 10000]];
+  const tries = [['0', 45000], ['6', 10000], ['5', 15000], ['4', 15000], ['3', 15000], ['8', 10000]];
   let last = '';
   for (const [p, to] of tries){
     await elm.cmd('ATSP' + p, 3000).catch(() => {});
     const t0 = Date.now(), label = 'Łączę się z autem: ' + PROTO[p] + '… ';
     connMsg(label); const tick = setInterval(() => connMsg(label + Math.round((Date.now() - t0) / 1000) + ' s'), 1000);
     try { const sup = await readSupported(to); clearInterval(tick); return sup; }
-    catch(e){ clearInterval(tick); if (e.foreign) throw e; last = e.message; logLine('er', 'Protokół „' + PROTO[p] + '” nie zadziałał'); }
+    catch(e){ clearInterval(tick); last = e.message; logLine('er', 'Protokół „' + PROTO[p] + '” nie zadziałał'); }
   }
   throw new Error('Adapter odpowiada, ale nie połączył się ze sterownikiem silnika żadnym protokołem. Czy zapłon jest włączony? Ostatni błąd: ' + last);
 }
@@ -651,8 +671,8 @@ async function connect(kind){
     connMsg(kind === 'demo' ? 'Uruchamiam symulator…' : 'Wybierz adapter z listy…');
     await tr.open(connMsg, logLine);
     S.tr = tr; tr.onClose = onLost;
-    const elm = new Elm(tr, logLine); S.elm = elm; $('#fbar').classList.add('hidden');
-    elm.onForeign = () => { const b = $('#fbar'); b.textContent = 'Uwaga: ' + FOREIGN; b.classList.remove('hidden'); };
+    const elm = new Elm(tr, logLine); S.elm = elm; S.single = true; $('#fbar').classList.add('hidden');
+    elm.onForeign = () => { const b = $('#fbar'); b.textContent = FOREIGN; b.classList.remove('hidden'); };
     connMsg('Inicjalizacja ELM327…');
     if (kind !== 'demo'){ await sleep(600); try { await tr.write('\r'); } catch(e){} await sleep(400); }
     let ver = '';
@@ -719,7 +739,7 @@ async function pollLoop(id){
     for (const pid of list){
       if (!S.polling || S.pollId !== id || !S.connected) return;
       try {
-        const lines = await S.elm.cmd('01' + hex2(pid) + (S.isCan ? '1' : ''), 3000, !S.logPoll);
+        const lines = await obd('01' + hex2(pid), f => f[0] === 0x41 && f[1] === pid, {tries: 3, timeout: 3000, quiet: !S.logPoll});
         const d = pidData(lines, pid), def = PID[pid];
         if (d && d.length >= def.f.length){ const v = def.f(...d); cyc[pid] = v; setVal(pid, v); cnt++; S.fails = 0; }
         else markStale(pid);
@@ -863,7 +883,7 @@ $('#recPanel').addEventListener('click', async e => {
 
 /* ---------- Kody błędów ---------- */
 async function readStatus(){
-  const l = await S.elm.cmd('0101', 5000);
+  const l = await obd('0101', f => f[0] === 0x41 && f[1] === 1);
   const d = pidData(l, 1); if (!d) return null;
   const on = !!(d[0] & 0x80), n = d[0] & 0x7F;
   const m = $('#mil'); m.className = 'mil' + (on ? ' on' : '');
@@ -876,8 +896,10 @@ async function readCodes(){
   const b = $('#bCodes'); busy(b, true);
   try {
     await readStatus().catch(() => {});
-    const st = await S.elm.cmd('03', 9000); const stored = isErr(st) && !st.some(l => /NO DATA/i.test(l)) ? null : parseDtcs(st, 3, S.isCan);
-    const pe = await S.elm.cmd('07', 9000).catch(() => []); const pend = parseDtcs(pe, 7, S.isCan).filter(c => !(stored || []).includes(c));
+    const st = await obd('03', f => f[0] === 0x43, {timeout: 9000, count: 4});
+    const got43 = toFrames(st).some(f => f[0] === 0x43);
+    const stored = got43 || st.some(l => /NO DATA/i.test(l)) ? parseDtcs(st, 3, S.isCan) : null;
+    const pe = await obd('07', f => f[0] === 0x47, {timeout: 9000, count: 4}).catch(() => []); const pend = parseDtcs(pe, 7, S.isCan).filter(c => !(stored || []).includes(c));
     if (stored === null) throw new Error('Sterownik nie zwrócił listy kodów (' + st.join(' ') + ').');
     const all = stored.map(c => ({c, s: 'zapisany'})).concat(pend.map(c => ({c, s: 'oczekujący'})));
     $('#codes').innerHTML = all.length ? all.map(x => '<li><span class="code">' + x.c + '</span><span class="tag' + (x.s === 'zapisany' ? ' st' : '') + '">' + x.s + '</span><span class="desc">' + esc(dtcDesc(x.c)) + '</span></li>').join('') : '<li><span class="desc" style="color:var(--ok)">Brak kodów błędów — ani zapisanych, ani oczekujących.</span></li>';
@@ -889,17 +911,17 @@ async function readCodes(){
 async function readFF(){
   const b = $('#bFF'); busy(b, true);
   try {
-    const l0 = await S.elm.cmd('020000', 6000);
+    const l0 = await obd('020000', f => f[0] === 0x42 && f[1] === 0, {timeout: 6000});
     let sup = null;
     for (const f of toFrames(l0)) if (f[0] === 0x42 && f[1] === 0 && f.length >= 7) sup = new Set(bitmapPids(f.slice(3, 7), 0));
     if (isErr(l0) && !sup) throw new Error('Brak danych freeze frame — sterownik ich nie ma (np. kody zostały skasowane).');
     let code = '';
-    const l2 = await S.elm.cmd('020200', 5000);
+    const l2 = await obd('020200', f => f[0] === 0x42 && f[1] === 2);
     for (const f of toFrames(l2)) if (f[0] === 0x42 && f[1] === 2 && f.length >= 5 && (f[3] || f[4])) code = dtcStr(f[3], f[4]);
     const rows = [];
     for (const p of FF_PIDS){
       if (sup && !sup.has(p)) continue;
-      const l = await S.elm.cmd('02' + hex2(p) + '00', 5000);
+      const l = await obd('02' + hex2(p) + '00', f => f[0] === 0x42 && f[1] === p);
       for (const f of toFrames(l)) if (f[0] === 0x42 && f[1] === p){ const d = f.slice(3), def = PID[p]; if (d.length >= def.f.length){ const v = def.f(...d); rows.push([def.n, def.txt ? (FUELSYS[v] || v) : fmt(v, def.d) + '\u00a0' + (def.u || '')]); } }
     }
     $('#ffTitle').textContent = 'Freeze frame' + (code ? ' — kod ' + code : '');
@@ -922,7 +944,7 @@ async function clearCodes(){
   if (!ok) return;
   const b = $('#bClr'); busy(b, true);
   try {
-    const l = await S.elm.cmd('04', 10000);
+    const l = await obd('04', f => f[0] === 0x44, {timeout: 10000});
     if (toFrames(l).some(f => f[0] === 0x44)){ toast('Kody skasowane.'); await readCodes(); $('#ffCard').classList.add('hidden'); }
     else toast('Sterownik nie potwierdził kasowania: ' + l.join(' '), true);
   } catch(e){ toast(e.message, true); }
